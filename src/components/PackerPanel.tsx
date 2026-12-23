@@ -37,13 +37,13 @@ interface PackerPanelProps {
 const STRATEGIES: Array<{ id: PackingStrategy; label: string; desc: string }> = [
   {
     id: 'volume',
-    label: 'Volume Optimal',
-    desc: 'Extreme-Point Best-Fit packing with tight wall contact and 6-axis rotation.',
+    label: 'Volume Heuristic',
+    desc: 'Multi-start Extreme-Point heuristic with tight wall contact and 6-axis rotation.',
   },
   {
     id: 'weight',
     label: 'Weight Balanced',
-    desc: 'Places dense items lowest and closest to the back panel for ergonomic carry.',
+    desc: 'Optimizes global center of gravity (empty bag + cargo) low and near the back panel.',
   },
   {
     id: 'access',
@@ -296,13 +296,26 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
         </div>
       </section>
 
-      {/* Collision status */}
+      {/* Collision & constraint validation */}
       <section className="pt-4 border-t border-slate-200 space-y-2">
-        <h3 className="text-[13px] font-semibold text-slate-900">Collision check</h3>
+        <div className="flex items-baseline justify-between">
+          <h3 className="text-[13px] font-semibold text-slate-900">Constraint validation</h3>
+          <span
+            className={`text-[11px] font-medium capitalize ${
+              collisions.status === 'valid'
+                ? 'text-emerald-700'
+                : collisions.status === 'warning'
+                ? 'text-amber-700'
+                : 'text-red-700'
+            }`}
+          >
+            {collisions.status}
+          </span>
+        </div>
         {collisions.totalIssues === 0 ? (
           <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
             <CheckCircle2 className="w-4 h-4 shrink-0" />
-            <span>Zero overlaps and all items fit within pockets.</span>
+            <span>Zero overlaps; pockets, envelope, and fragile rules pass.</span>
           </div>
         ) : (
           <div className="space-y-1.5">
@@ -315,6 +328,7 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
                 <div className="min-w-0">
                   <div className="font-medium leading-snug">
                     {pair.aName} overlaps {pair.bName}
+                    {pair.crossPocket ? ' (cross-pocket)' : ''}
                   </div>
                   <div className="font-mono tabular-nums text-[10px] text-red-600 mt-0.5">
                     {pair.overlapX}×{pair.overlapY}×{pair.overlapZ} cm overlap
@@ -324,18 +338,41 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
             ))}
             {collisions.boundaries.map((b) => (
               <div
-                key={b.instanceId}
+                key={`${b.scope}::${b.instanceId}`}
+                className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-2.5 py-2 text-xs text-red-800"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                <div className="min-w-0">
+                  <div className="font-medium leading-snug">
+                    {b.itemName} outside{' '}
+                    {b.scope === 'bag_envelope' ? 'bag interior' : b.pocketName}
+                  </div>
+                  <div className="font-mono tabular-nums text-[10px] text-red-600 mt-0.5">
+                    +{b.maxOverflowCm} cm ({b.axes.join(', ')})
+                  </div>
+                </div>
+              </div>
+            ))}
+            {collisions.fragileViolations.map((fv) => (
+              <div
+                key={fv.id}
                 className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-xs text-amber-900"
               >
                 <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
                 <div className="min-w-0">
                   <div className="font-medium leading-snug">
-                    {b.itemName} outside {b.pocketName}
-                  </div>
-                  <div className="font-mono tabular-nums text-[10px] text-amber-700 mt-0.5">
-                    +{b.maxOverflowCm} cm ({b.axes.join(', ')})
+                    {fv.heavyItemName} ({fv.heavyWeightG}g) rests on fragile {fv.fragileItemName}
                   </div>
                 </div>
+              </div>
+            ))}
+            {collisions.pocketIssues.map((pi) => (
+              <div
+                key={pi.id}
+                className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-xs text-amber-900"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                <div className="min-w-0 leading-snug">{pi.message}</div>
               </div>
             ))}
           </div>

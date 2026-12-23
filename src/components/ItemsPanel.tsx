@@ -124,26 +124,32 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
       if (!Array.isArray(detected) || detected.length === 0) {
         throw new Error('No packable items could be identified in this photo.');
       }
-      const created: GearItem[] = detected.map((d, idx) => ({
-        id: `item-${Date.now()}-${idx}`,
-        name: d.name || `Item ${idx + 1}`,
-        category: d.category || 'gear',
-        shape: d.shape || 'box',
-        width: d.width,
-        height: d.height,
-        depth: d.depth,
-        weightG: d.weightG,
-        color: d.color || ITEM_COLORS[(items.length + idx) % ITEM_COLORS.length],
-        allowRotation: d.allowRotation ?? true,
-        keepUpright: d.keepUpright ?? false,
-        fragile: d.fragile ?? false,
-        compressible: d.compressible ?? false,
-        compressionRatio: d.compressible ? Math.min(0.35, Math.max(0.1, d.compressionRatio || 0.2)) : 0,
-        preferredPocketId: 'auto',
-        quantity: 1,
-        photoUrl: detected.length === 1 ? dataUrl : undefined,
-        notes: d.notes,
-      }));
+      const created: GearItem[] = detected.map((d, idx) => {
+        const fragile = Boolean(d.fragile);
+        const compressible = !fragile && Boolean(d.compressible);
+        return {
+          id: `item-${Date.now()}-${idx}`,
+          name: d.name || `Item ${idx + 1}`,
+          category: d.category || 'gear',
+          shape: d.shape || 'box',
+          width: d.width,
+          height: d.height,
+          depth: d.depth,
+          weightG: d.weightG,
+          color: d.color || ITEM_COLORS[(items.length + idx) % ITEM_COLORS.length],
+          allowRotation: d.allowRotation ?? true,
+          keepUpright: d.keepUpright ?? false,
+          fragile,
+          compressible,
+          compressionRatio: compressible ? Math.min(0.35, Math.max(0.1, d.compressionRatio || 0.2)) : 0,
+          preferredPocketId: 'auto',
+          quantity: 1,
+          photoUrl: detected.length === 1 ? dataUrl : undefined,
+          notes: d.notes,
+          measurementSource: 'ai_estimate',
+          measurementConfidence: d.confidence,
+        };
+      });
       onAddItems(created);
       setLastDetectedCount(created.length);
       if (created.length === 1) {
@@ -431,6 +437,14 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
                           <span className={isAnyUnpacked ? 'text-amber-700 font-medium' : ''}>
                             {isAnyUnpacked ? 'Does not fit' : pocketName}
                           </span>
+                          {item.measurementSource === 'ai_estimate' && (
+                            <>
+                              {' · '}
+                              <span className="text-amber-700">
+                                Est. {Math.round((item.measurementConfidence ?? 0.65) * 100)}%
+                              </span>
+                            </>
+                          )}
                         </div>
                       </div>
                       {isAnyUnpacked && (
@@ -571,14 +585,24 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
                           <input
                             type="checkbox"
                             checked={item.fragile}
-                            onChange={(e) => onUpdateItem(item.id, { fragile: e.target.checked })}
+                            onChange={(e) =>
+                              onUpdateItem(item.id, {
+                                fragile: e.target.checked,
+                                ...(e.target.checked ? { compressible: false, compressionRatio: 0 } : {}),
+                              })
+                            }
                           />
                           Fragile
                         </label>
-                        <label className="inline-flex items-center gap-1.5">
+                        <label
+                          className={`inline-flex items-center gap-1.5 ${
+                            item.fragile ? 'opacity-45' : ''
+                          }`}
+                        >
                           <input
                             type="checkbox"
-                            checked={item.compressible}
+                            disabled={item.fragile}
+                            checked={!item.fragile && item.compressible}
                             onChange={(e) =>
                               onUpdateItem(item.id, {
                                 compressible: e.target.checked,
@@ -591,6 +615,23 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
                           Compressible
                         </label>
                       </div>
+
+                      {item.measurementSource === 'ai_estimate' && (
+                        <div className="flex items-center justify-between gap-2 rounded-md bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[11px] text-amber-900">
+                          <span>
+                            Estimated from photo ({Math.round((item.measurementConfidence ?? 0.65) * 100)}% conf.)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateItem(item.id, { measurementSource: 'user_confirmed' })
+                            }
+                            className="font-semibold text-[#C2410C] hover:underline whitespace-nowrap"
+                          >
+                            Confirm
+                          </button>
+                        </div>
+                      )}
 
                       <div className="flex items-center gap-1.5 pt-1">
                         {ITEM_COLORS.slice(0, 9).map((c) => (

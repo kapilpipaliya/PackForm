@@ -13,6 +13,7 @@ import {
   PBRMaterial,
   PointerDragBehavior,
   PointerEventTypes,
+  Quaternion,
   Scene,
   ShadowGenerator,
   StandardMaterial,
@@ -237,6 +238,8 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
   const itemMeshMapRef = useRef<Map<string, Mesh>>(new Map());
   const draggingInstanceRef = useRef<string | null>(null);
   const photoTexCacheRef = useRef<Map<string, Texture>>(new Map());
+  const dragRafRef = useRef<number | null>(null);
+  const pendingDragRef = useRef<{ instanceId: string; pos: Vec3; pocketId: string } | null>(null);
 
   // Track Shift key for live vertical dragging
   useEffect(() => {
@@ -544,9 +547,13 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
     for (const pocket of bag.pockets) {
       const exp = getPocketExplodeOffset(pocket, bag, explodeAmount);
       const isFocused = activePocketId === pocket.id;
-      const hasViolation = collisions.boundaries.some((b) => b.pocketId === pocket.id);
-      const baseColor = hasViolation
+      const hasItemViolation = collisions.boundaries.some((b) => b.pocketId === pocket.id);
+      const hasPocketIssue = collisions.invalidPocketIds.has(pocket.id);
+      const hasViolation = hasItemViolation || hasPocketIssue;
+      const baseColor = hasItemViolation
         ? new Color3(0.86, 0.15, 0.15)
+        : hasPocketIssue
+        ? new Color3(0.92, 0.42, 0.05)
         : hexToColor3(pocket.color, '#3B82F6');
 
       const pCenter = new Vector3(
@@ -603,7 +610,15 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
       fMat.specularColor = Color3.Black();
       floorPlate.material = fMat;
     }
-  }, [bag, xrayMode, explodeAmount, activePocketId, showBagPhoto, collisions.boundaries]);
+  }, [
+    bag,
+    xrayMode,
+    explodeAmount,
+    activePocketId,
+    showBagPhoto,
+    collisions.boundaries,
+    collisions.invalidPocketIds,
+  ]);
 
   // Rebuild or update item meshes
   useEffect(() => {
@@ -635,6 +650,19 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
       }
     }
 
+    // Evict unused textures from cache to keep GPU memory clean
+    const activePhotoUrls = new Set<string>();
+    if (bag.photoUrl) activePhotoUrls.add(bag.photoUrl);
+    for (const it of items) {
+      if (it.photoUrl) activePhotoUrls.add(it.photoUrl);
+    }
+    for (const [url, tex] of photoTexCacheRef.current.entries()) {
+      if (!activePhotoUrls.has(url)) {
+        tex.dispose();
+        photoTexCacheRef.current.delete(url);
+      }
+    }
+
     const useVerticalDrag = dragAxisMode === 'y' || shiftHeld;
 
     for (const pl of visiblePlacements) {
@@ -646,10 +674,12 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
       const isSelected = selectedInstanceId === pl.instanceId;
       const isColliding = collisions.collidingIds.has(pl.instanceId);
       const isOutOfBounds = collisions.boundaryIds.has(pl.instanceId);
+      const isFragileWarn = collisions.fragileViolationIds.has(pl.instanceId);
 
-      // Recreate mesh cleanly if shape or dimensions changed
+      // Build mesh in its TRUE unrotated baseSize so rotations physically re-orient bottles/capsules
+      const base = pl.baseSize ?? pl.size;
       const existing = itemMeshMapRef.current.get(pl.instanceId);
-      const sizeKey = `${item.shape}_${pl.size.x}_${pl.size.y}_${pl.size.z}_${item.photoUrl ?? ''}`;
+      const sizeKey = `${item.shape}_${base.x}_${base.y}_${base.z}_${item.photoUrl ?? ''}`;
 
       let mesh: Mesh;
       if (existing && existing.metadata?.sizeKey === sizeKey) {
@@ -664,27 +694,26 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
           existing.dispose(false, true);
         }
 
-        // Exact bounding-box-matched geometry
         if (item.shape === 'cylinder') {
-          const diam = Math.min(pl.size.x, pl.size.z);
+          const diam = Math.min(base.x, base.z);
           mesh = MeshBuilder.CreateCylinder(
             `item_${pl.instanceId}`,
-            { diameter: diam, height: pl.size.y, tessellation: 24 },
+            { diameter: diam, height: base.y, tessellation: 24 },
             scene
           );
-          if (Math.abs(pl.size.x - pl.size.z) > 0.2) {
-            mesh.scaling.x = pl.size.x / Math.max(0.1, diam);
-            mesh.scaling.z = pl.size.z / Math.max(0.1, diam);
+          if (Math.abs(base.x - base.z) > 0.2) {
+            mesh.scaling.x = base.x / Math.max(0.1, diam);
+            mesh.scaling.z = base.z / Math.max(0.1, diam);
           }
         } else if (item.shape === 'capsule') {
-          const maxAxis = Math.max(pl.size.x, pl.size.y, pl.size.z);
-          const isXLong = pl.size.x >= pl.size.y && pl.size.x >= pl.size.z;
-          const isZLong = !isXLong && pl.size.z >= pl.size.y;
+          const maxAxis = Math.max(base.x, base.y, base.z);
+          const isXLong = base.x >= base.y && base.x >= base.z;
+          const isZLong = !isXLong && base.z >= base.y;
           const r = isXLong
-            ? Math.min(pl.size.y, pl.size.z) / 2
+            ? Math.min(base.y, base.z) / 2
             : isZLong
-            ? Math.min(pl.size.x, pl.size.y) / 2
-            : Math.min(pl.size.x, pl.size.z) / 2;
+            ? Math.min(base.x, base.y) / 2
+            : Math.min(base.x, base.z) / 2;
           mesh = MeshBuilder.CreateCapsule(
             `item_${pl.instanceId}`,
             {
@@ -703,10 +732,9 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
             mesh.bakeCurrentTransformIntoVertices();
           }
         } else {
-          // Box or Flat
           mesh = MeshBuilder.CreateBox(
             `item_${pl.instanceId}`,
-            { width: pl.size.x, height: pl.size.y, depth: pl.size.z },
+            { width: base.x, height: base.y, depth: base.z },
             scene
           );
         }
@@ -718,7 +746,6 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
           shadowGen.addShadowCaster(mesh);
         }
 
-        // Attach PointerDragBehavior
         const dragBehavior = new PointerDragBehavior({
           dragPlaneNormal: useVerticalDrag ? new Vector3(0, 0, 1) : new Vector3(0, 1, 0),
         });
@@ -738,7 +765,6 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
           const expAmt = callbacksRef.current.explodeAmount;
           const meshPos = mesh.position;
 
-          // Subtract current explode offset to obtain true bag-space coordinates
           const curPocket = curBag.pockets.find((p) => p.id === mesh.metadata?.pocketId);
           const curExp = curPocket ? getPocketExplodeOffset(curPocket, curBag, expAmt) : Vector3.Zero();
           let bx = meshPos.x - curExp.x;
@@ -751,7 +777,6 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
             bz = Math.round(bz * 2) / 2;
           }
 
-          // Keep item floor >= 0
           const halfY = (mesh.metadata?.halfY as number) || 1;
           if (by < halfY) by = halfY;
 
@@ -760,18 +785,38 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
               ? (mesh.metadata?.pocketId as string) || curBag.pockets[0]?.id || 'main'
               : findNearestPocketId({ x: bx, y: by, z: bz }, curBag);
 
-          callbacksRef.current.onMovePlacement(
-            pl.instanceId,
-            {
+          // rAF-throttle parent state/collision recomputation while keeping mesh GPU drag instant
+          pendingDragRef.current = {
+            instanceId: pl.instanceId,
+            pos: {
               x: Math.round(bx * 100) / 100,
               y: Math.round(by * 100) / 100,
               z: Math.round(bz * 100) / 100,
             },
-            newPocketId
-          );
+            pocketId: newPocketId,
+          };
+          if (dragRafRef.current === null) {
+            dragRafRef.current = requestAnimationFrame(() => {
+              dragRafRef.current = null;
+              const p = pendingDragRef.current;
+              pendingDragRef.current = null;
+              if (p) {
+                callbacksRef.current.onMovePlacement(p.instanceId, p.pos, p.pocketId);
+              }
+            });
+          }
         });
 
         dragBehavior.onDragEndObservable.add(() => {
+          if (dragRafRef.current !== null) {
+            cancelAnimationFrame(dragRafRef.current);
+            dragRafRef.current = null;
+          }
+          const pending = pendingDragRef.current;
+          pendingDragRef.current = null;
+          if (pending) {
+            callbacksRef.current.onMovePlacement(pending.instanceId, pending.pos, pending.pocketId);
+          }
           draggingInstanceRef.current = null;
           const canvas = scene.getEngine().getRenderingCanvas();
           if (canvas && cameraRef.current) {
@@ -785,11 +830,19 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
         itemMeshMapRef.current.set(pl.instanceId, mesh);
       }
 
+      // Apply exact extrinsic X -> Y -> Z rotation quaternion matching src/lib/packing/orientations.ts
+      const rx = (pl.rotationDeg.x * Math.PI) / 180;
+      const ry = (pl.rotationDeg.y * Math.PI) / 180;
+      const rz = (pl.rotationDeg.z * Math.PI) / 180;
+      const qX = Quaternion.RotationAxis(new Vector3(1, 0, 0), rx);
+      const qY = Quaternion.RotationAxis(new Vector3(0, 1, 0), ry);
+      const qZ = Quaternion.RotationAxis(new Vector3(0, 0, 1), rz);
+      mesh.rotationQuaternion = qZ.multiply(qY).multiply(qX);
+
       // Sync latest drag metadata
       mesh.metadata.pocketId = pl.pocketId;
       mesh.metadata.halfY = pl.size.y / 2;
 
-      // Update drag plane dynamically if Shift or axis mode toggled
       const bh = dragBehaviorsRef.current.get(pl.instanceId);
       if (bh && activeDragId !== pl.instanceId) {
         if (useVerticalDrag) {
@@ -803,10 +856,11 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
         }
       }
 
-      // Only overwrite mesh position from React state when not actively dragging that mesh
       if (activeDragId !== pl.instanceId) {
         mesh.position.set(pl.position.x + exp.x, pl.position.y + exp.y, pl.position.z + exp.z);
       }
+
+      void isFragileWarn;
 
       // Apply calibrated PBR material (with optional uploaded item photo!)
       let mat = mesh.material as PBRMaterial | null;
@@ -848,27 +902,8 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
         mat.alpha = 0.96;
       }
 
-      // Crisp selection / collision / lock wireframe child overlay
+      // Remove legacy child wireframes on item meshes (axis-aligned AABB cages live in overlayRoot)
       mesh.getChildMeshes(true).forEach((child) => child.dispose());
-      if (isColliding || isOutOfBounds || isSelected || pl.locked) {
-        const wireColor = isColliding
-          ? new Color3(0.92, 0.12, 0.12)
-          : isOutOfBounds
-          ? new Color3(0.95, 0.38, 0.05)
-          : isSelected
-          ? new Color3(0.92, 0.35, 0.05)
-          : new Color3(0.2, 0.25, 0.33);
-        const wBox = createWireBoxLines(
-          `wire_${pl.instanceId}`,
-          pl.size.x + 0.45,
-          pl.size.y + 0.45,
-          pl.size.z + 0.45,
-          wireColor,
-          scene,
-          isSelected || isColliding ? 0.98 : 0.65
-        );
-        wBox.parent = mesh;
-      }
     }
   }, [
     bag,
@@ -882,7 +917,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
     playbackStepLimit,
   ]);
 
-  // Rebuild collision link lines overlay
+  // Rebuild world-space axis-aligned selection/collision/lock wireframe cages + collision links
   useEffect(() => {
     const scene = sceneRef.current;
     const overlayRoot = overlayRootRef.current;
@@ -891,6 +926,37 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
 
     const placementMap = new Map(placements.map((p) => [p.instanceId, p]));
     const pocketMap = new Map(bag.pockets.map((p) => [p.id, p]));
+
+    for (const pl of placements) {
+      if (playbackStepLimit !== null && pl.packOrder > playbackStepLimit) continue;
+      const isColliding = collisions.collidingIds.has(pl.instanceId);
+      const isOutOfBounds = collisions.boundaryIds.has(pl.instanceId);
+      const isFragileWarn = collisions.fragileViolationIds.has(pl.instanceId);
+      const isSelected = selectedInstanceId === pl.instanceId;
+      if (!isColliding && !isOutOfBounds && !isFragileWarn && !isSelected && !pl.locked) continue;
+
+      const pocket = pocketMap.get(pl.pocketId);
+      const exp = pocket ? getPocketExplodeOffset(pocket, bag, explodeAmount) : Vector3.Zero();
+      const wireColor = isColliding
+        ? new Color3(0.92, 0.12, 0.12)
+        : isOutOfBounds || isFragileWarn
+        ? new Color3(0.95, 0.38, 0.05)
+        : isSelected
+        ? new Color3(0.92, 0.35, 0.05)
+        : new Color3(0.2, 0.25, 0.33);
+
+      const wBox = createWireBoxLines(
+        `wire_${pl.instanceId}`,
+        pl.size.x + 0.45,
+        pl.size.y + 0.45,
+        pl.size.z + 0.45,
+        wireColor,
+        scene,
+        isSelected || isColliding ? 0.98 : 0.65
+      );
+      wBox.position.set(pl.position.x + exp.x, pl.position.y + exp.y, pl.position.z + exp.z);
+      wBox.parent = overlayRoot;
+    }
 
     for (const pair of collisions.pairs) {
       const a = placementMap.get(pair.aId);
@@ -916,7 +982,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
       link.isPickable = false;
       link.parent = overlayRoot;
     }
-  }, [collisions.pairs, placements, bag, explodeAmount, playbackStepLimit]);
+  }, [collisions, placements, bag, explodeAmount, playbackStepLimit, selectedInstanceId]);
 
   // Center of Gravity plumb marker
   useEffect(() => {

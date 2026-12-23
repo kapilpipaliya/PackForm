@@ -1,0 +1,184 @@
+import type { BagSpec, GearItem, PlacedItem, PocketSpec, Vec3 } from '../../types/packing';
+
+/** 0.8 mm geometric tolerance to eliminate floating-point false positives on touching faces */
+export const EPS = 0.08;
+
+/** Heavy threshold above which a non-fragile item must never stack onto a fragile item */
+export const FRAGILE_STACK_MAX_WEIGHT_G = 350;
+
+export interface AABB {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+}
+
+export interface ItemInstance {
+  instanceId: string;
+  item: GearItem;
+  copyIndex: number;
+}
+
+export function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+/**
+ * Returns the usable interior envelope of the bag shell, accounting for wall/padding thickness.
+ * External side pockets (marked `external: true` or type `'side'`) are validated separately.
+ */
+export function getBagInteriorBounds(bag: BagSpec): AABB {
+  const wall = Math.max(0, Math.min(3, bag.wallThicknessCm ?? 0.5));
+  const halfW = Math.max(1, bag.width / 2 - wall);
+  const halfD = Math.max(1, bag.depth / 2 - wall);
+  return {
+    minX: round2(-halfW),
+    maxX: round2(halfW),
+    minY: round2(wall),
+    maxY: round2(Math.max(wall + 1, bag.height - wall)),
+    minZ: round2(-halfD),
+    maxZ: round2(halfD),
+  };
+}
+
+export function getPocketBounds(pocket: PocketSpec): AABB {
+  const halfW = pocket.width / 2;
+  const halfD = pocket.depth / 2;
+  return {
+    minX: round2(pocket.offsetX - halfW),
+    maxX: round2(pocket.offsetX + halfW),
+    minY: round2(pocket.offsetY),
+    maxY: round2(pocket.offsetY + pocket.height),
+    minZ: round2(pocket.offsetZ - halfD),
+    maxZ: round2(pocket.offsetZ + halfD),
+  };
+}
+
+export function getBoxFromPlacement(p: PlacedItem): AABB {
+  return {
+    minX: p.position.x - p.size.x / 2,
+    maxX: p.position.x + p.size.x / 2,
+    minY: p.position.y - p.size.y / 2,
+    maxY: p.position.y + p.size.y / 2,
+    minZ: p.position.z - p.size.z / 2,
+    maxZ: p.position.z + p.size.z / 2,
+  };
+}
+
+export function boxesOverlap(a: AABB, b: AABB, tol = EPS): boolean {
+  return (
+    a.minX < b.maxX - tol &&
+    a.maxX > b.minX + tol &&
+    a.minY < b.maxY - tol &&
+    a.maxY > b.minY + tol &&
+    a.minZ < b.maxZ - tol &&
+    a.maxZ > b.minZ + tol
+  );
+}
+
+export function getOverlapExtents(
+  a: AABB,
+  b: AABB
+): { ox: number; oy: number; oz: number; volume: number } {
+  const ox = Math.max(0, Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX));
+  const oy = Math.max(0, Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY));
+  const oz = Math.max(0, Math.min(a.maxZ, b.maxZ) - Math.max(a.minZ, b.minZ));
+  return { ox, oy, oz, volume: ox * oy * oz };
+}
+
+export function getOverflowAxes(
+  inner: AABB,
+  outer: AABB,
+  tol = EPS
+): { axes: ('left' | 'right' | 'bottom' | 'top' | 'back' | 'front')[]; maxOverflowCm: number } {
+  const axes: ('left' | 'right' | 'bottom' | 'top' | 'back' | 'front')[] = [];
+  let maxOverflow = 0;
+
+  const check = (delta: number, axis: 'left' | 'right' | 'bottom' | 'top' | 'back' | 'front') => {
+    if (delta > tol) {
+      axes.push(axis);
+      if (delta > maxOverflow) maxOverflow = delta;
+    }
+  };
+
+  check(outer.minX - inner.minX, 'left');
+  check(inner.maxX - outer.maxX, 'right');
+  check(outer.minY - inner.minY, 'bottom');
+  check(inner.maxY - outer.maxY, 'top');
+  check(outer.minZ - inner.minZ, 'back');
+  check(inner.maxZ - outer.maxZ, 'front');
+
+  return { axes, maxOverflowCm: round2(maxOverflow) };
+}
+
+export function fitsInBounds(box: AABB, outer: AABB, tol = EPS): boolean {
+  return (
+    box.minX >= outer.minX - tol &&
+    box.maxX <= outer.maxX + tol &&
+    box.minY >= outer.minY - tol &&
+    box.maxY <= outer.maxY + tol &&
+    box.minZ >= outer.minZ - tol &&
+    box.maxZ <= outer.maxZ + tol
+  );
+}
+
+export function expandItemInstances(items: GearItem[]): ItemInstance[] {
+  const instances: ItemInstance[] = [];
+  for (const item of items) {
+    const qty = Math.max(1, Math.min(12, Math.floor(item.quantity || 1)));
+    for (let i = 0; i < qty; i++) {
+      instances.push({
+        instanceId: qty === 1 ? item.id : `${item.id}__${i + 1}`,
+        item,
+        copyIndex: i + 1,
+      });
+    }
+  }
+  return instances;
+}
+
+/**
+ * Effective unrotated bounding box after optional compression.
+ * Hard constraint: fragile items are NEVER compressed regardless of toggle or ratio.
+ */
+export function getEffectiveSize(item: GearItem, applyCompression: boolean): Vec3 {
+  if (!applyCompression || item.fragile || !item.compressible || item.compressionRatio <= 0) {
+    return { x: round2(item.width), y: round2(item.height), z: round2(item.depth) };
+  }
+  const safeRatio = Math.max(0, Math.min(0.35, item.compressionRatio));
+  const factor = Math.max(0.65, 1 - safeRatio);
+  return {
+    x: round2(item.width * (1 - safeRatio * 0.3)),
+    y: round2(item.height * (1 - safeRatio * 0.3)),
+    z: round2(item.depth * factor),
+  };
+}
+
+/**
+ * Returns true if box `upper` is directly resting on top of box `lower` with meaningful overlap.
+ */
+export function isRestingOn(
+  upper: AABB,
+  lower: AABB,
+  verticalGapTol = 0.35
+): {
+  resting: boolean;
+  contactArea: number;
+} {
+  const gap = Math.abs(upper.minY - lower.maxY);
+  if (gap > verticalGapTol) return { resting: false, contactArea: 0 };
+  const ox = Math.min(upper.maxX, lower.maxX) - Math.max(upper.minX, lower.minX);
+  const oz = Math.min(upper.maxZ, lower.maxZ) - Math.max(upper.minZ, lower.minZ);
+  if (ox <= EPS || oz <= EPS) return { resting: false, contactArea: 0 };
+  return { resting: true, contactArea: ox * oz };
+}
+
+export function sizesMatch(a: Vec3, b: Vec3, tol = 0.25): boolean {
+  return (
+    Math.abs(a.x - b.x) <= tol &&
+    Math.abs(a.y - b.y) <= tol &&
+    Math.abs(a.z - b.z) <= tol
+  );
+}

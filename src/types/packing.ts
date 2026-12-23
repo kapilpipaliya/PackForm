@@ -22,6 +22,10 @@ export type PocketType =
 
 export type PackingStrategy = 'volume' | 'weight' | 'access';
 
+export type MeasurementSource = 'preset' | 'ai_estimate' | 'user_confirmed';
+
+export type ValidationStatus = 'valid' | 'warning' | 'invalid';
+
 export interface Vec3 {
   x: number; // cm — left (-) to right (+)
   y: number; // cm — bottom (0) to top (+)
@@ -42,8 +46,12 @@ export interface PocketSpec {
   offsetZ: number;
   color: string;
   accessPriority: number; // 1 = quick outer access, 5 = deep main cavity
+  /** External side/front pockets may legitimately protrude slightly beyond main shell */
+  external?: boolean;
   photoUrl?: string;
   description?: string;
+  measurementSource?: MeasurementSource;
+  measurementConfidence?: number; // 0..1
 }
 
 export interface BagSpec {
@@ -55,12 +63,16 @@ export interface BagSpec {
   width: number;
   height: number;
   depth: number;
+  /** Shell/padding wall thickness subtracted on each side for interior envelope checks */
+  wallThicknessCm?: number;
   emptyWeightG: number;
   maxWeightG: number;
   shellColor: string;
   accentColor: string;
   photoUrl?: string;
   material?: string;
+  measurementSource?: MeasurementSource;
+  measurementConfidence?: number;
   pockets: PocketSpec[];
 }
 
@@ -69,7 +81,7 @@ export interface GearItem {
   name: string;
   category: ItemCategory;
   shape: ItemShape;
-  /** Uncompressed bounding box in cm (X=width, Y=height, Z=depth) */
+  /** Uncompressed base bounding box in cm (X=width, Y=height, Z=depth) at rotation (0,0,0) */
   width: number;
   height: number;
   depth: number;
@@ -79,12 +91,14 @@ export interface GearItem {
   keepUpright: boolean;
   fragile: boolean;
   compressible: boolean;
-  /** 0 to 0.35 (35% max compression when packing toggle is enabled) */
+  /** 0 to 0.35 (35% max compression when packing toggle is enabled; always 0 for fragile) */
   compressionRatio: number;
   preferredPocketId: string | 'auto';
   quantity: number;
   photoUrl?: string;
   notes?: string;
+  measurementSource?: MeasurementSource;
+  measurementConfidence?: number;
 }
 
 export interface PlacedItem {
@@ -93,11 +107,13 @@ export interface PlacedItem {
   itemId: string;
   copyIndex: number;
   pocketId: string;
-  /** Bottom-center? No: center X, center Y, center Z in bag-world cm coordinates (floor = Y=0) */
+  /** Center X, center Y, center Z in bag-world cm coordinates (floor = Y=0) */
   position: Vec3;
-  /** Current effective oriented extents in cm after rotation & compression */
+  /** Unrotated effective base extents in cm (after compression, before rotationDeg) */
+  baseSize?: Vec3;
+  /** Current world-space axis-aligned extents in cm after rotation & compression */
   size: Vec3;
-  /** Euler rotation in 90-degree increments (degrees: 0, 90, 180, 270) */
+  /** Euler rotation in 90-degree increments (degrees: 0, 90, 180, 270) applied as X then Y then Z */
   rotationDeg: Vec3;
   /** Step index assigned by packing algorithm (1-based) */
   packOrder: number;
@@ -111,6 +127,9 @@ export interface CollisionPair {
   bId: string;
   aName: string;
   bName: string;
+  aPocketId: string;
+  bPocketId: string;
+  crossPocket: boolean;
   overlapX: number;
   overlapY: number;
   overlapZ: number;
@@ -122,15 +141,55 @@ export interface BoundaryViolation {
   itemName: string;
   pocketId: string;
   pocketName: string;
+  scope: 'pocket' | 'bag_envelope';
   axes: ('left' | 'right' | 'bottom' | 'top' | 'back' | 'front')[];
   maxOverflowCm: number;
+}
+
+export interface PocketIssue {
+  id: string;
+  kind: 'envelope_overflow' | 'pocket_overlap';
+  pocketId: string;
+  pocketName: string;
+  otherPocketId?: string;
+  otherPocketName?: string;
+  axes?: ('left' | 'right' | 'bottom' | 'top' | 'back' | 'front')[];
+  maxOverflowCm: number;
+  message: string;
+}
+
+export interface FragileViolation {
+  id: string;
+  fragileInstanceId: string;
+  fragileItemName: string;
+  heavyInstanceId: string;
+  heavyItemName: string;
+  heavyWeightG: number;
+}
+
+export interface LockedConflict {
+  instanceId: string;
+  itemName: string;
+  reason:
+    | 'missing_item'
+    | 'missing_pocket'
+    | 'dimension_mismatch'
+    | 'out_of_pocket'
+    | 'out_of_bag'
+    | 'collision';
+  message: string;
 }
 
 export interface CollisionReport {
   pairs: CollisionPair[];
   boundaries: BoundaryViolation[];
+  pocketIssues: PocketIssue[];
+  fragileViolations: FragileViolation[];
   collidingIds: Set<string>;
   boundaryIds: Set<string>;
+  fragileViolationIds: Set<string>;
+  invalidPocketIds: Set<string>;
+  status: ValidationStatus;
   totalIssues: number;
 }
 
@@ -154,19 +213,24 @@ export interface PackingMetrics {
   unpackedInstanceIds: string[];
   cargoWeightG: number;
   totalWeightG: number;
-  /** Center of Gravity in bag-relative normalized coordinates (-1..1 for X/Z, 0..1 for Y) */
+  /** Global Center of Gravity (bag empty mass + cargo) normalized (-1..1 for X/Z, 0..1 for Y) */
   cogNormalized: Vec3;
   cogCm: Vec3;
+  cargoOnlyCogCm: Vec3;
   balanceScorePct: number;
   runtimeMs: number;
+  validationStatus: ValidationStatus;
   pocketMetrics: PocketMetric[];
 }
 
 export interface PackingResult {
   placements: PlacedItem[];
   unpackedInstanceIds: string[];
+  lockedConflicts: LockedConflict[];
+  pocketIssues: PocketIssue[];
   metrics: PackingMetrics;
   collisions: CollisionReport;
+  validationStatus: ValidationStatus;
 }
 
 export interface PackingSnapshot {
@@ -178,6 +242,7 @@ export interface PackingSnapshot {
   placements: PlacedItem[];
   utilizationPct: number;
   weightG: number;
+  validationStatus?: ValidationStatus;
 }
 
 export interface AnalyzedBagResponse {
@@ -190,6 +255,8 @@ export interface AnalyzedBagResponse {
   maxWeightG: number;
   shellColor: string;
   material: string;
+  confidence: number;
+  source: 'ai_estimate';
   pockets: Array<{
     name: string;
     type: PocketType;
@@ -202,6 +269,7 @@ export interface AnalyzedBagResponse {
     color: string;
     accessPriority: number;
     description?: string;
+    confidence?: number;
   }>;
 }
 
@@ -214,6 +282,8 @@ export interface AnalyzedPocketResponse {
   color: string;
   accessPriority: number;
   description?: string;
+  confidence: number;
+  source: 'ai_estimate';
 }
 
 export interface AnalyzedItemResponse {
@@ -231,4 +301,6 @@ export interface AnalyzedItemResponse {
   compressible: boolean;
   compressionRatio: number;
   notes?: string;
+  confidence: number;
+  source: 'ai_estimate';
 }

@@ -19,13 +19,15 @@ import { BAG_PRESETS, DEFAULT_GEAR_ITEMS } from './data/presets';
 import {
   computeMetrics,
   detectCollisions,
-  dropItemToSurface,
+  dropItemToSurfaceDetailed,
+  expandItemInstances,
   rotatePlacement90,
   run3DBinPacking,
 } from './lib/binPacking';
 import type {
   BagSpec,
   GearItem,
+  LockedConflict,
   PackingSnapshot,
   PackingStrategy,
   PlacedItem,
@@ -45,12 +47,20 @@ interface SavedState {
   bag: BagSpec;
   items: GearItem[];
   placements: PlacedItem[];
+  unpackedInstanceIds?: string[];
   strategy: PackingStrategy;
   applyCompression: boolean;
   snapshots: PackingSnapshot[];
 }
 
-function loadInitialState(): SavedState {
+function computeUnpackedFromState(items: GearItem[], placements: PlacedItem[]): string[] {
+  const placedIds = new Set(placements.map((p) => p.instanceId));
+  return expandItemInstances(items)
+    .filter((inst) => !placedIds.has(inst.instanceId))
+    .map((inst) => inst.instanceId);
+}
+
+function loadInitialState(): SavedState & { unpackedInstanceIds: string[] } {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
@@ -67,6 +77,8 @@ function loadInitialState(): SavedState {
           bag: parsed.bag,
           items: parsed.items,
           placements: res,
+          // Always recompute unpacked IDs authoritatively from manifest vs restored placements
+          unpackedInstanceIds: computeUnpackedFromState(parsed.items, res),
           strategy: parsed.strategy ?? 'volume',
           applyCompression: parsed.applyCompression ?? true,
           snapshots: Array.isArray(parsed.snapshots) ? parsed.snapshots : [],
@@ -86,6 +98,7 @@ function loadInitialState(): SavedState {
     bag: initialBag,
     items: initialItems,
     placements: packed.placements,
+    unpackedInstanceIds: packed.unpackedInstanceIds,
     strategy: 'volume',
     applyCompression: true,
     snapshots: [],
@@ -101,7 +114,11 @@ export default function App() {
   const [bag, setBag] = useState<BagSpec>(initial.bag);
   const [items, setItems] = useState<GearItem[]>(initial.items);
   const [placements, setPlacements] = useState<PlacedItem[]>(initial.placements);
-  const [unpackedInstanceIds, setUnpackedInstanceIds] = useState<string[]>([]);
+  const [unpackedInstanceIds, setUnpackedInstanceIds] = useState<string[]>(
+    initial.unpackedInstanceIds
+  );
+  const [lockedConflicts, setLockedConflicts] = useState<LockedConflict[]>([]);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [lastRuntimeMs, setLastRuntimeMs] = useState(0);
 
   const [strategy, setStrategy] = useState<PackingStrategy>(initial.strategy);
@@ -109,10 +126,12 @@ export default function App() {
   const [snapToGrid, setSnapToGrid] = useState<boolean>(true);
   const [snapshots, setSnapshots] = useState<PackingSnapshot[]>(initial.snapshots);
 
-  // Undo / Redo history for placements
+  // Undo / Redo history kept strictly outside React state updaters
   const [history, setHistory] = useState<PlacedItem[][]>([initial.placements]);
   const [historyIndex, setHistoryIndex] = useState(0);
-  const dragSnapshotRef = useRef<PlacedItem[] | null>(null);
+  const placementsRef = useRef<PlacedItem[]>(initial.placements);
+  placementsRef.current = placements;
+  const dragStartSnapshotRef = useRef<PlacedItem[] | null>(null);
 
   // Viewport controls
   const [selectedInstanceId, setSelectedInstanceId] = useState<string | null>(null);
@@ -139,8 +158,16 @@ export default function App() {
     [placements, bag, itemsById]
   );
   const metrics = useMemo(
-    () => computeMetrics(bag, items, placements, unpackedInstanceIds, lastRuntimeMs),
-    [bag, items, placements, unpackedInstanceIds, lastRuntimeMs]
+    () =>
+      computeMetrics(
+        bag,
+        items,
+        placements,
+        unpackedInstanceIds,
+        lastRuntimeMs,
+        collisions.status
+      ),
+    [bag, items, placements, unpackedInstanceIds, lastRuntimeMs, collisions.status]
   );
 
   // Persist workspace locally (debounced)
@@ -151,6 +178,7 @@ export default function App() {
           bag,
           items,
           placements,
+          unpackedInstanceIds,
           strategy,
           applyCompression,
           snapshots,
@@ -161,10 +189,14 @@ export default function App() {
       }
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [bag, items, placements, strategy, applyCompression, snapshots]);
+  }, [bag, items, placements, unpackedInstanceIds, strategy, applyCompression, snapshots]);
 
-  const pushHistory = useCallback(
-    (next: PlacedItem[]) => {
+  const commitPlacements = useCallback(
+    (next: PlacedItem[], nextUnpacked?: string[]) => {
+      setPlacements(next);
+      if (nextUnpacked) {
+        setUnpackedInstanceIds(nextUnpacked);
+      }
       setHistory((prev) => {
         const sliced = prev.slice(0, historyIndex + 1);
         const updated = [...sliced, next];
@@ -187,16 +219,20 @@ export default function App() {
       const result = run3DBinPacking(nextBag, nextItems, {
         strategy: nextStrategy,
         applyCompression: nextCompression,
-        existingPlacements: keepLocked ? placements : [],
+        existingPlacements: keepLocked ? placementsRef.current : [],
       });
-      setPlacements(result.placements);
-      setUnpackedInstanceIds(result.unpackedInstanceIds);
+      setLockedConflicts(result.lockedConflicts);
       setLastRuntimeMs(result.metrics.runtimeMs);
       setPlaybackStepLimit(null);
       setIsPlayingSequence(false);
-      pushHistory(result.placements);
+      setStatusNotice(
+        result.lockedConflicts.length > 0
+          ? `${result.lockedConflicts.length} locked item(s) had conflicts and were re-evaluated.`
+          : null
+      );
+      commitPlacements(result.placements, result.unpackedInstanceIds);
     },
-    [bag, items, strategy, applyCompression, placements, pushHistory]
+    [bag, items, strategy, applyCompression, commitPlacements]
   );
 
   // Playback timer
@@ -234,108 +270,112 @@ export default function App() {
     const target = history[historyIndex - 1];
     setHistoryIndex(historyIndex - 1);
     setPlacements(target);
-  }, [history, historyIndex]);
+    setUnpackedInstanceIds(computeUnpackedFromState(items, target));
+  }, [history, historyIndex, items]);
 
   const handleRedo = useCallback(() => {
     if (historyIndex >= history.length - 1) return;
     const target = history[historyIndex + 1];
     setHistoryIndex(historyIndex + 1);
     setPlacements(target);
-  }, [history, historyIndex]);
+    setUnpackedInstanceIds(computeUnpackedFromState(items, target));
+  }, [history, historyIndex, items]);
 
   const handleMovePlacement = useCallback((instanceId: string, newPos: Vec3, newPocketId: string) => {
-    setPlacements((prev) => {
-      if (!dragSnapshotRef.current) dragSnapshotRef.current = prev;
-      return prev.map((p) =>
+    if (!dragStartSnapshotRef.current) {
+      dragStartSnapshotRef.current = placementsRef.current;
+    }
+    setPlacements((prev) =>
+      prev.map((p) =>
         p.instanceId === instanceId ? { ...p, position: newPos, pocketId: newPocketId } : p
-      );
-    });
+      )
+    );
   }, []);
 
   const handleDragEnd = useCallback(() => {
-    dragSnapshotRef.current = null;
-    setPlacements((current) => {
-      pushHistory(current);
-      return current;
-    });
-  }, [pushHistory]);
+    const startSnap = dragStartSnapshotRef.current;
+    dragStartSnapshotRef.current = null;
+    if (!startSnap) return;
+    const finalPlacements = placementsRef.current;
+    if (finalPlacements !== startSnap) {
+      commitPlacements(finalPlacements);
+    }
+  }, [commitPlacements]);
 
   const handleRotateSelected = useCallback(
     (axis: 'x' | 'y' | 'z') => {
       if (!selectedInstanceId) return;
-      setPlacements((prev) => {
-        const next = prev.map((p) =>
-          p.instanceId === selectedInstanceId ? rotatePlacement90(p, axis) : p
-        );
-        pushHistory(next);
-        return next;
-      });
+      const next = placementsRef.current.map((p) =>
+        p.instanceId === selectedInstanceId ? rotatePlacement90(p, axis) : p
+      );
+      commitPlacements(next);
     },
-    [selectedInstanceId, pushHistory]
+    [selectedInstanceId, commitPlacements]
   );
 
   const handleDropSelected = useCallback(() => {
     if (!selectedInstanceId) return;
-    setPlacements((prev) => {
-      const target = prev.find((p) => p.instanceId === selectedInstanceId);
-      if (!target) return prev;
-      const dropped = dropItemToSurface(target, prev, bag);
-      const next = prev.map((p) => (p.instanceId === selectedInstanceId ? dropped : p));
-      pushHistory(next);
-      return next;
-    });
-  }, [selectedInstanceId, bag, pushHistory]);
+    const current = placementsRef.current;
+    const target = current.find((p) => p.instanceId === selectedInstanceId);
+    if (!target) return;
+    const res = dropItemToSurfaceDetailed(target, current, bag, itemsById);
+    if (!res.valid) {
+      setStatusNotice(res.reason ?? 'Could not drop item into a valid spot.');
+      return;
+    }
+    setStatusNotice(null);
+    const next = current.map((p) => (p.instanceId === selectedInstanceId ? res.placement : p));
+    commitPlacements(next);
+  }, [selectedInstanceId, bag, itemsById, commitPlacements]);
 
   const handleDropAllGravity = useCallback(() => {
-    setPlacements((prev) => {
-      // Sort lowest to highest so stacked items settle naturally on top of lower ones
-      const sorted = [...prev].sort((a, b) => a.position.y - b.position.y);
-      const settled: PlacedItem[] = [];
-      for (const pl of sorted) {
-        if (pl.locked) {
-          settled.push(pl);
-        } else {
-          settled.push(dropItemToSurface(pl, settled, bag));
-        }
+    const sorted = [...placementsRef.current].sort((a, b) => a.position.y - b.position.y);
+    const settled: PlacedItem[] = [];
+    let blockedCount = 0;
+    for (const pl of sorted) {
+      if (pl.locked) {
+        settled.push(pl);
+      } else {
+        const res = dropItemToSurfaceDetailed(pl, settled, bag, itemsById);
+        settled.push(res.placement);
+        if (!res.valid) blockedCount += 1;
       }
-      pushHistory(settled);
-      return settled;
-    });
-  }, [bag, pushHistory]);
+    }
+    setStatusNotice(
+      blockedCount > 0
+        ? `${blockedCount} item(s) could not settle without leaving pocket bounds or colliding.`
+        : null
+    );
+    commitPlacements(settled);
+  }, [bag, itemsById, commitPlacements]);
 
   const handleToggleLock = useCallback(
     (instanceId: string) => {
-      setPlacements((prev) => {
-        const next = prev.map((p) =>
-          p.instanceId === instanceId ? { ...p, locked: !p.locked } : p
-        );
-        pushHistory(next);
-        return next;
-      });
+      const next = placementsRef.current.map((p) =>
+        p.instanceId === instanceId ? { ...p, locked: !p.locked } : p
+      );
+      commitPlacements(next);
     },
-    [pushHistory]
+    [commitPlacements]
   );
 
   const handleChangeSelectedPocket = (pocketId: string) => {
     if (!selectedInstanceId) return;
     const pocket = bag.pockets.find((p) => p.id === pocketId);
     if (!pocket) return;
-    setPlacements((prev) => {
-      const next = prev.map((p) => {
-        if (p.instanceId !== selectedInstanceId) return p;
-        return {
-          ...p,
-          pocketId,
-          position: {
-            x: pocket.offsetX,
-            y: pocket.offsetY + p.size.y / 2,
-            z: pocket.offsetZ,
-          },
-        };
-      });
-      pushHistory(next);
-      return next;
+    const next = placementsRef.current.map((p) => {
+      if (p.instanceId !== selectedInstanceId) return p;
+      return {
+        ...p,
+        pocketId,
+        position: {
+          x: pocket.offsetX,
+          y: pocket.offsetY + p.size.y / 2,
+          z: pocket.offsetZ,
+        },
+      };
     });
+    commitPlacements(next);
   };
 
   // Global keyboard shortcuts
@@ -557,13 +597,13 @@ export default function App() {
                       placements: placements.map((p) => ({ ...p })),
                       utilizationPct: metrics.utilizationPct,
                       weightG: metrics.totalWeightG,
+                      validationStatus: collisions.status,
                     };
                     setSnapshots((prev) => [snap, ...prev]);
                   }}
                   onLoadSnapshot={(snap) => {
                     setStrategy(snap.strategy);
-                    setPlacements(snap.placements);
-                    pushHistory(snap.placements);
+                    commitPlacements(snap.placements, computeUnpackedFromState(items, snap.placements));
                   }}
                   onDeleteSnapshot={(snapId) => {
                     setSnapshots((prev) => prev.filter((s) => s.id !== snapId));
@@ -695,7 +735,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* Top-right compact numeric readout */}
+          {/* Top-right compact numeric & validation readout */}
           <div className="no-print absolute top-3.5 right-3.5 z-10 h-8 px-3 rounded-lg bg-white/88 backdrop-blur-md border border-slate-200/90 shadow-sm flex items-center gap-3 text-xs font-mono tabular-nums text-slate-800 whitespace-nowrap">
             <span>{metrics.utilizationPct}% full</span>
             <span aria-hidden="true" className="text-slate-300">|</span>
@@ -703,14 +743,16 @@ export default function App() {
             <span aria-hidden="true" className="text-slate-300">|</span>
             <span
               className={
-                collisions.totalIssues > 0
+                collisions.status === 'invalid'
                   ? 'text-red-600 font-semibold inline-flex items-center gap-1'
+                  : collisions.status === 'warning'
+                  ? 'text-amber-700 font-semibold inline-flex items-center gap-1'
                   : 'text-emerald-700 font-medium'
               }
             >
-              {collisions.totalIssues > 0 && <AlertTriangle className="w-3.5 h-3.5" />}
-              {collisions.totalIssues === 0
-                ? '0 collisions'
+              {collisions.status !== 'valid' && <AlertTriangle className="w-3.5 h-3.5" />}
+              {collisions.status === 'valid'
+                ? 'Valid'
                 : `${collisions.totalIssues} ${collisions.totalIssues === 1 ? 'issue' : 'issues'}`}
             </span>
           </div>
@@ -793,42 +835,82 @@ export default function App() {
             </div>
           )}
 
-          {/* Live collision alert toast (only visible when overlapping/out-of-bounds) */}
-          {collisions.totalIssues > 0 && (
+          {/* Live collision / lock conflict alert toast */}
+          {(collisions.totalIssues > 0 || lockedConflicts.length > 0 || statusNotice) && (
             <div
               role="alert"
-              className="no-print absolute bottom-9 right-3.5 z-10 w-64 rounded-xl border border-red-200 bg-white/95 backdrop-blur-md shadow-lg p-3 space-y-2"
+              className={`no-print absolute bottom-9 right-3.5 z-10 w-72 rounded-xl border bg-white/95 backdrop-blur-md shadow-lg p-3 space-y-2 ${
+                collisions.status === 'invalid' ? 'border-red-200' : 'border-amber-200'
+              }`}
             >
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-red-700">
-                <AlertTriangle className="w-4 h-4 shrink-0" />
-                <span>
-                  {collisions.totalIssues} collision{' '}
-                  {collisions.totalIssues === 1 ? 'detected' : 'issues detected'}
+              <div
+                className={`flex items-center justify-between gap-1.5 text-xs font-semibold ${
+                  collisions.status === 'invalid' ? 'text-red-700' : 'text-amber-800'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  {collisions.totalIssues > 0
+                    ? `${collisions.totalIssues} validation ${collisions.totalIssues === 1 ? 'issue' : 'issues'}`
+                    : lockedConflicts.length > 0
+                    ? `${lockedConflicts.length} lock conflict(s)`
+                    : 'Notice'}
                 </span>
+                {collisions.totalIssues === 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLockedConflicts([]);
+                      setStatusNotice(null);
+                    }}
+                    className="text-[11px] font-medium text-slate-500 hover:text-slate-800"
+                  >
+                    Dismiss
+                  </button>
+                )}
               </div>
-              <div className="text-[11px] text-slate-600 space-y-0.5 max-h-24 overflow-y-auto">
+              <div className="text-[11px] text-slate-600 space-y-0.5 max-h-28 overflow-y-auto">
+                {statusNotice && <div>{statusNotice}</div>}
+                {lockedConflicts.slice(0, 2).map((lc) => (
+                  <div key={lc.instanceId} className="truncate text-amber-800">
+                    {lc.message}
+                  </div>
+                ))}
                 {collisions.pairs.slice(0, 3).map((p) => (
                   <div key={p.id} className="truncate">
-                    {p.aName} ↔ {p.bName}{' '}
+                    {p.aName} ↔ {p.bName}
+                    {p.crossPocket ? ' (cross-pocket)' : ''}{' '}
                     <span className="font-mono text-red-600">
                       ({p.overlapX}×{p.overlapY}×{p.overlapZ}cm)
                     </span>
                   </div>
                 ))}
                 {collisions.boundaries.slice(0, 2).map((b) => (
-                  <div key={b.instanceId} className="truncate">
-                    {b.itemName} outside {b.pocketName}{' '}
-                    <span className="font-mono text-amber-700">(+{b.maxOverflowCm}cm)</span>
+                  <div key={`${b.scope}::${b.instanceId}`} className="truncate">
+                    {b.itemName} outside {b.scope === 'bag_envelope' ? 'bag' : b.pocketName}{' '}
+                    <span className="font-mono text-red-600">(+{b.maxOverflowCm}cm)</span>
+                  </div>
+                ))}
+                {collisions.fragileViolations.slice(0, 2).map((fv) => (
+                  <div key={fv.id} className="truncate text-amber-800">
+                    Heavy {fv.heavyItemName} on fragile {fv.fragileItemName}
+                  </div>
+                ))}
+                {collisions.pocketIssues.slice(0, 2).map((pi) => (
+                  <div key={pi.id} className="truncate text-amber-800">
+                    {pi.message}
                   </div>
                 ))}
               </div>
-              <button
-                type="button"
-                onClick={() => runPack(bag, items, strategy, applyCompression, false)}
-                className="w-full py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-700 transition-colors"
-              >
-                Resolve collisions
-              </button>
+              {collisions.totalIssues > 0 && (
+                <button
+                  type="button"
+                  onClick={() => runPack(bag, items, strategy, applyCompression, false)}
+                  className="w-full py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-700 transition-colors"
+                >
+                  Resolve issues
+                </button>
+              )}
             </div>
           )}
 

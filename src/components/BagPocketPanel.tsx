@@ -58,6 +58,7 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
               id: `pocket-${Date.now()}-${idx}`,
               name: p.name || `Pocket ${idx + 1}`,
               type: p.type || 'main',
+              external: p.type === 'side',
               width: p.width,
               height: p.height,
               depth: p.depth,
@@ -67,6 +68,8 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
               color: p.color || POCKET_COLORS[idx % POCKET_COLORS.length],
               accessPriority: p.accessPriority ?? 3,
               description: p.description,
+              measurementSource: 'ai_estimate',
+              measurementConfidence: p.confidence ?? analyzed.confidence,
             }))
           : bag.pockets;
 
@@ -80,11 +83,14 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
           width: analyzed.width,
           height: analyzed.height,
           depth: analyzed.depth,
+          wallThicknessCm: 0.5,
           emptyWeightG: analyzed.emptyWeightG,
           maxWeightG: analyzed.maxWeightG,
           shellColor: analyzed.shellColor || '#374151',
           material: analyzed.material || 'Fabric',
           photoUrl: dataUrl,
+          measurementSource: 'ai_estimate',
+          measurementConfidence: analyzed.confidence,
           pockets: nextPockets,
         },
         true
@@ -113,6 +119,7 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
         id: `pocket-${Date.now()}`,
         name: analyzed.name || 'New Pocket',
         type: analyzed.type || 'front',
+        external: analyzed.type === 'side',
         width: Math.min(analyzed.width, bag.width + 6),
         height: Math.min(analyzed.height, bag.height),
         depth: Math.min(analyzed.depth, bag.depth),
@@ -123,6 +130,8 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
         accessPriority: analyzed.accessPriority ?? 2,
         photoUrl: dataUrl,
         description: analyzed.description,
+        measurementSource: 'ai_estimate',
+        measurementConfidence: analyzed.confidence,
       };
       onUpdateBag({ ...bag, pockets: [...bag.pockets, newPocket] }, false);
       setExpandedPocketId(newPocket.id);
