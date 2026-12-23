@@ -9,6 +9,7 @@ import {
   buildPackingMarkdown,
   compareStrategies,
   computeMetrics,
+  computePackingSuggestions,
   computeRotatedExtents,
   detectCollisions,
   dropItemToSurfaceDetailed,
@@ -21,6 +22,16 @@ import {
   validateLockedPlacements,
   validatePocketGeometry,
 } from '../../binPacking.ts';
+import {
+  formatItemWeight,
+  formatLengthTriplet,
+  formatTotalWeight,
+  formatVolume,
+  fromDisplayLength,
+  fromDisplaySmallWeight,
+  toDisplayLength,
+  toDisplaySmallWeight,
+} from '../../units.ts';
 import {
   applyDragMove,
   commitHistorySnapshot,
@@ -1502,6 +1513,132 @@ test('findNearestValidPlacement locates narrow exact-face slot missed by a 1.5 c
   const after = detectCollisions([pA, fixed.placement], bag, map);
   assert.equal(after.pairs.length, 0);
   assert.equal(after.boundaries.length, 0);
+});
+
+test('unit conversions preserve canonical cm/g values across round-trips', () => {
+  const cm = 30.48; // 12 in exact
+  assert.equal(toDisplayLength(cm, 'imperial', 2), 12);
+  assert.equal(fromDisplayLength(12, 'imperial'), 30.48);
+  assert.equal(toDisplayLength(25.4, 'metric', 1), 25.4);
+  assert.equal(fromDisplayLength(25.4, 'metric'), 25.4);
+
+  const g = 454; // ~16.0 oz / ~1.00 lb
+  assert.equal(toDisplaySmallWeight(g, 'imperial', 1), 16);
+  assert.equal(fromDisplaySmallWeight(16, 'imperial'), 454);
+
+  assert.equal(formatLengthTriplet(25.4, 50.8, 20.32, 'imperial'), '10×20×8 in');
+  assert.equal(formatItemWeight(200, 'metric'), '200 g');
+  assert.equal(formatItemWeight(1000, 'imperial'), '2.2 lb');
+  assert.equal(formatTotalWeight(4536, 'imperial', 2), '10.00 lb');
+  assert.equal(formatVolume(10, 'metric'), '10.0 L');
+  assert.equal(formatVolume(10, 'imperial'), '610 in³');
+});
+
+test('computePackingSuggestions suggests removing heaviest item to clear overweight limit', () => {
+  const bag = makeBag({ emptyWeightG: 1000, maxWeightG: 3000 });
+  const light = makeItem({ id: 'light', name: 'Socks', width: 8, height: 6, depth: 6, weightG: 300 });
+  const heavy = makeItem({ id: 'heavy', name: 'Laptop', width: 10, height: 10, depth: 4, weightG: 2200 });
+  const items = [light, heavy];
+  const res = run3DBinPacking(bag, items, { strategy: 'volume', applyCompression: false });
+  assert.equal(res.collisions.weightLimitViolation?.kind, 'max_weight');
+  const suggestions = computePackingSuggestions(
+    bag,
+    items,
+    res.placements,
+    res.collisions,
+    res.unpackedInstanceIds,
+    { strategy: 'volume', applyCompression: false }
+  );
+  const removeHeavy = suggestions.find((s) => s.kind === 'remove_heavy_item');
+  assert.ok(removeHeavy);
+  assert.equal(removeHeavy.itemId, 'heavy');
+  assert.equal(removeHeavy.severity, 'critical');
+});
+
+test('computePackingSuggestions recommends enabling compression when it fits unpacked gear', () => {
+  const bag = makeBag({
+    pockets: [
+      {
+        id: 'main',
+        name: 'Tight Main',
+        type: 'main',
+        width: 20,
+        height: 20,
+        depth: 10,
+        offsetX: 0,
+        offsetY: 1,
+        offsetZ: 0,
+        color: '#3B82F6',
+        accessPriority: 4,
+      },
+    ],
+  });
+  // Without compression: 11 cm deep doesn't fit in 10 cm pocket. With 25% compression: ~8.25 cm fits!
+  const jacket = makeItem({
+    id: 'jacket',
+    name: 'Puffer Jacket',
+    category: 'apparel',
+    width: 18,
+    height: 18,
+    depth: 11,
+    compressible: true,
+    compressionRatio: 0.25,
+    allowRotation: false,
+    keepUpright: true,
+  });
+  const res = run3DBinPacking(bag, [jacket], { strategy: 'volume', applyCompression: false });
+  assert.equal(res.unpackedInstanceIds.length, 1);
+  const suggestions = computePackingSuggestions(
+    bag,
+    [jacket],
+    res.placements,
+    res.collisions,
+    res.unpackedInstanceIds,
+    { strategy: 'volume', applyCompression: false }
+  );
+  assert.ok(suggestions.some((s) => s.kind === 'enable_compression'));
+});
+
+test('computePackingSuggestions recommends allowing rotation on blocked unrotated item', () => {
+  const bag = makeBag({
+    pockets: [
+      {
+        id: 'main',
+        name: 'Wide Shallow',
+        type: 'main',
+        width: 25,
+        height: 12,
+        depth: 12,
+        offsetX: 0,
+        offsetY: 1,
+        offsetZ: 0,
+        color: '#3B82F6',
+        accessPriority: 4,
+      },
+    ],
+  });
+  const box = makeItem({
+    id: 'tallbox',
+    name: 'Organizer Box',
+    width: 10,
+    height: 22,
+    depth: 10,
+    allowRotation: false,
+    keepUpright: false,
+  });
+  const res = run3DBinPacking(bag, [box], { strategy: 'volume', applyCompression: false });
+  assert.equal(res.unpackedInstanceIds.length, 1);
+  const suggestions = computePackingSuggestions(
+    bag,
+    [box],
+    res.placements,
+    res.collisions,
+    res.unpackedInstanceIds,
+    { strategy: 'volume', applyCompression: false }
+  );
+  const rot = suggestions.find((s) => s.kind === 'enable_rotation');
+  assert.ok(rot);
+  assert.equal(rot.itemId, 'tallbox');
 });
 
 

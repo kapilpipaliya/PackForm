@@ -22,13 +22,25 @@ import { BAG_PRESETS, DEFAULT_GEAR_ITEMS } from './data/presets';
 import {
   compareStrategies,
   computeMetrics,
+  computePackingSuggestions,
   detectCollisions,
   dropItemToSurfaceDetailed,
   expandItemInstances,
   findNearestValidPlacement,
   rotatePlacement90,
   run3DBinPacking,
+  type PackingSuggestion,
 } from './lib/binPacking';
+import {
+  formatItemWeight,
+  formatLength,
+  formatLengthTriplet,
+  formatTotalWeight,
+  formatVolume,
+  loadUnitSystem,
+  saveUnitSystem,
+  type UnitSystem,
+} from './lib/units';
 import {
   applyDragMove,
   commitHistorySnapshot,
@@ -141,6 +153,7 @@ export default function App() {
   const [strategy, setStrategy] = useState<PackingStrategy>(initial.strategy);
   const [applyCompression, setApplyCompression] = useState<boolean>(initial.applyCompression);
   const [snapToGrid, setSnapToGrid] = useState<boolean>(true);
+  const [unitSystem, setUnitSystem] = useState<UnitSystem>(() => loadUnitSystem());
   const [snapshots, setSnapshots] = useState<PackingSnapshot[]>(initial.snapshots);
   const [library, setLibrary] = useState<MeasurementLibrary>(() => loadLibrary());
   const [isDragging, setIsDragging] = useState(false);
@@ -277,10 +290,36 @@ export default function App() {
     }
   }, [tab, isDragging, comparisonKey, currentComparisonKey]);
 
-  // Persist local measurement library
+  // Persist local measurement library & unit preference
   useEffect(() => {
     saveLibrary(library);
   }, [library]);
+
+  useEffect(() => {
+    saveUnitSystem(unitSystem);
+  }, [unitSystem]);
+
+  // Deterministic what-if suggestions for unpacked items or overweight loads
+  const suggestions = useMemo(() => {
+    if (tab !== 'packer' || isDragging) return [];
+    if (unpackedInstanceIds.length === 0 && !collisions.weightLimitViolation) return [];
+    return computePackingSuggestions(bag, items, placements, collisions, unpackedInstanceIds, {
+      strategy,
+      applyCompression,
+      formatWeight: (g) => formatTotalWeight(g, unitSystem, 2),
+    });
+  }, [
+    tab,
+    isDragging,
+    bag,
+    items,
+    placements,
+    collisions,
+    unpackedInstanceIds,
+    strategy,
+    applyCompression,
+    unitSystem,
+  ]);
 
   // Persist workspace locally (debounced)
   useEffect(() => {
@@ -511,6 +550,49 @@ export default function App() {
     commitPlacements(next);
   };
 
+  const handleApplySuggestion = useCallback(
+    (sg: PackingSuggestion) => {
+      if (sg.kind === 'enable_compression') {
+        setApplyCompression(true);
+        runPack(bag, items, strategy, true, false);
+        setStatusNotice('Enabled compression and re-packed.');
+      } else if (sg.kind === 'switch_strategy' && sg.strategy) {
+        setStrategy(sg.strategy);
+        runPack(bag, items, sg.strategy, applyCompression, false);
+        setStatusNotice(`Switched strategy to ${sg.strategy} and re-packed.`);
+      } else if (sg.kind === 'enable_rotation' && sg.itemId) {
+        const nextItems = items.map((it) =>
+          it.id === sg.itemId ? { ...it, allowRotation: true } : it
+        );
+        setItems(nextItems);
+        runPack(bag, nextItems, strategy, applyCompression, false);
+        setStatusNotice('Allowed free rotation and re-packed.');
+      } else if (sg.kind === 'mark_compressible' && sg.itemId) {
+        const nextItems = items.map((it) =>
+          it.id === sg.itemId ? { ...it, compressible: true, compressionRatio: 0.25 } : it
+        );
+        setItems(nextItems);
+        setApplyCompression(true);
+        runPack(bag, nextItems, strategy, true, false);
+        setStatusNotice('Marked item compressible (25%) and re-packed.');
+      } else if (sg.kind === 'remove_heavy_item' && sg.itemId) {
+        const nextItems = items.filter((it) => it.id !== sg.itemId);
+        setItems(nextItems);
+        if (
+          selectedInstanceId &&
+          dragHistoryRef.current.current.some(
+            (p) => p.instanceId === selectedInstanceId && p.itemId === sg.itemId
+          )
+        ) {
+          setSelectedInstanceId(null);
+        }
+        runPack(bag, nextItems, strategy, applyCompression, true);
+        setStatusNotice(sg.title);
+      }
+    },
+    [bag, items, strategy, applyCompression, selectedInstanceId, runPack]
+  );
+
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -594,13 +676,43 @@ export default function App() {
           })}
         </nav>
 
-        <button
-          type="button"
-          onClick={() => runPack(bag, items, strategy, applyCompression, true)}
-          className="px-4 py-2 rounded-lg bg-[#EA580C] text-white text-xs font-semibold hover:bg-[#C2410C] active:scale-[0.99] transition-all whitespace-nowrap shrink-0"
-        >
-          Auto-Pack 3D
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <div
+            role="group"
+            aria-label="Unit system"
+            className="h-8 p-0.5 rounded-lg border border-slate-200 bg-slate-50 flex items-center text-[11px] font-medium"
+          >
+            <button
+              type="button"
+              onClick={() => setUnitSystem('metric')}
+              className={`px-2 h-full rounded-md transition-colors whitespace-nowrap ${
+                unitSystem === 'metric'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              cm / g
+            </button>
+            <button
+              type="button"
+              onClick={() => setUnitSystem('imperial')}
+              className={`px-2 h-full rounded-md transition-colors whitespace-nowrap ${
+                unitSystem === 'imperial'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              in / lb
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => runPack(bag, items, strategy, applyCompression, true)}
+            className="px-4 py-2 rounded-lg bg-[#EA580C] text-white text-xs font-semibold hover:bg-[#C2410C] active:scale-[0.99] transition-all whitespace-nowrap shrink-0"
+          >
+            Auto-Pack 3D
+          </button>
+        </div>
       </header>
 
       {/* Main studio workspace */}
@@ -612,7 +724,8 @@ export default function App() {
               <div className="min-w-0">
                 <div className="text-xs font-semibold text-slate-900 truncate">{bag.name}</div>
                 <div className="font-mono tabular-nums text-[11px] text-slate-500 truncate">
-                  {bag.width}×{bag.height}×{bag.depth} cm · {metrics.totalCapacityLiters.toFixed(1)} L
+                  {formatLengthTriplet(bag.width, bag.height, bag.depth, unitSystem)} ·{' '}
+                  {formatVolume(metrics.totalCapacityLiters, unitSystem)}
                 </div>
               </div>
               <button
@@ -633,6 +746,7 @@ export default function App() {
                   savedBags={library.bags}
                   activePocketId={activePocketId}
                   showBagPhoto={showBagPhoto}
+                  unitSystem={unitSystem}
                   onToggleShowBagPhoto={() => setShowBagPhoto((v) => !v)}
                   onSelectPreset={(preset) => {
                     setBag(preset);
@@ -670,6 +784,7 @@ export default function App() {
                   placements={placements}
                   unpackedInstanceIds={unpackedInstanceIds}
                   selectedInstanceId={selectedInstanceId}
+                  unitSystem={unitSystem}
                   onAddItems={(newItems) => {
                     const next = [...items, ...newItems];
                     setItems(next);
@@ -728,8 +843,10 @@ export default function App() {
                   bag={bag}
                   strategy={strategy}
                   strategyComparison={strategyComparison}
+                  suggestions={suggestions}
                   comparisonStale={comparisonKey !== currentComparisonKey}
                   onRefreshComparison={runStrategyComparison}
+                  onApplySuggestion={handleApplySuggestion}
                   applyCompression={applyCompression}
                   snapToGrid={snapToGrid}
                   metrics={metrics}
@@ -738,6 +855,7 @@ export default function App() {
                   totalPlaced={placements.length}
                   playbackStepLimit={playbackStepLimit}
                   isPlayingSequence={isPlayingSequence}
+                  unitSystem={unitSystem}
                   onChangeStrategy={(nextStrategy) => {
                     setStrategy(nextStrategy);
                     runPack(bag, items, nextStrategy, applyCompression, true);
@@ -768,6 +886,7 @@ export default function App() {
                   strategy={strategy}
                   applyCompression={applyCompression}
                   snapshots={snapshots}
+                  unitSystem={unitSystem}
                   onSaveSnapshot={(label) => {
                     const snap: PackingSnapshot = {
                       id: `snap-${Date.now()}`,
@@ -833,6 +952,7 @@ export default function App() {
             explodeAmount={explodeAmount}
             cutawayRatio={cutawayRatio}
             showLabels={showLabels}
+            unitSystem={unitSystem}
             captureRef={captureScreenshotRef}
             showGrid={showGrid}
             showCoG={showCoG}
@@ -962,7 +1082,7 @@ export default function App() {
           <div className="no-print absolute top-3.5 right-3.5 z-10 h-8 px-3 rounded-lg bg-white/88 backdrop-blur-md border border-slate-200/90 shadow-sm flex items-center gap-3 text-xs font-mono tabular-nums text-slate-800 whitespace-nowrap">
             <span>{metrics.utilizationPct}% full</span>
             <span aria-hidden="true" className="text-slate-300">|</span>
-            <span>{(metrics.totalWeightG / 1000).toFixed(2)} kg</span>
+            <span>{formatTotalWeight(metrics.totalWeightG, unitSystem, 2)}</span>
             <span aria-hidden="true" className="text-slate-300">|</span>
             <span
               className={
@@ -999,8 +1119,13 @@ export default function App() {
                     {selectedItem.name}
                   </div>
                   <div className="font-mono tabular-nums text-[10px] text-slate-500">
-                    {selectedPlacement.size.x}×{selectedPlacement.size.y}×{selectedPlacement.size.z}{' '}
-                    cm · {selectedItem.weightG}g
+                    {formatLengthTriplet(
+                      selectedPlacement.size.x,
+                      selectedPlacement.size.y,
+                      selectedPlacement.size.z,
+                      unitSystem
+                    )}{' '}
+                    · {formatItemWeight(selectedItem.weightG, unitSystem)}
                   </div>
                 </div>
               </div>
@@ -1121,14 +1246,16 @@ export default function App() {
                     {p.aName} ↔ {p.bName}
                     {p.crossPocket ? ' (cross-pocket)' : ''}{' '}
                     <span className="font-mono text-red-600">
-                      ({p.overlapX}×{p.overlapY}×{p.overlapZ}cm)
+                      ({formatLengthTriplet(p.overlapX, p.overlapY, p.overlapZ, unitSystem)})
                     </span>
                   </div>
                 ))}
                 {collisions.boundaries.slice(0, 2).map((b) => (
                   <div key={`${b.scope}::${b.instanceId}`} className="truncate">
                     {b.itemName} outside {b.scope === 'bag_envelope' ? 'bag' : b.pocketName}{' '}
-                    <span className="font-mono text-red-600">(+{b.maxOverflowCm}cm)</span>
+                    <span className="font-mono text-red-600">
+                      (+{formatLength(b.maxOverflowCm, unitSystem)})
+                    </span>
                   </div>
                 ))}
                 {collisions.fragileViolations.slice(0, 2).map((fv) => (
@@ -1154,12 +1281,14 @@ export default function App() {
                         : 'text-amber-800'
                     }`}
                   >
-                    {collisions.weightLimitViolation.message}
+                    {collisions.weightLimitViolation.kind === 'max_weight'
+                      ? `Weight ${formatTotalWeight(collisions.weightLimitViolation.totalWeightG, unitSystem)} > max ${formatTotalWeight(collisions.weightLimitViolation.limitG, unitSystem)}`
+                      : `Weight ${formatTotalWeight(collisions.weightLimitViolation.totalWeightG, unitSystem)} > target ${formatTotalWeight(collisions.weightLimitViolation.limitG, unitSystem)}`}
                   </div>
                 )}
                 {collisions.hazardWarnings.slice(0, 2).map((hw) => (
                   <div key={hw.id} className="truncate text-amber-800">
-                    {hw.liquidItemName} near {hw.sensitiveItemName} ({hw.distanceCm}cm)
+                    {hw.liquidItemName} near {hw.sensitiveItemName} ({formatLength(hw.distanceCm, unitSystem)})
                   </div>
                 ))}
               </div>

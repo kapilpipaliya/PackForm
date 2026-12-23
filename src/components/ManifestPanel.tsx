@@ -21,6 +21,14 @@ import {
   getBagEffectiveOuterDimensions,
 } from '../lib/binPacking';
 import { parseWorkspaceSnapshot, type ParsedWorkspace } from '../lib/workspaceStorage';
+import {
+  formatItemWeight,
+  formatLengthCompact,
+  formatLengthTriplet,
+  formatSignedWeight,
+  formatTotalWeight,
+  type UnitSystem,
+} from '../lib/units';
 import type {
   BagSpec,
   GearItem,
@@ -39,6 +47,7 @@ interface ManifestPanelProps {
   strategy: PackingStrategy;
   applyCompression: boolean;
   snapshots: PackingSnapshot[];
+  unitSystem: UnitSystem;
   onSaveSnapshot: (label: string) => void;
   onLoadSnapshot: (snap: PackingSnapshot) => void;
   onDeleteSnapshot: (snapId: string) => void;
@@ -56,6 +65,7 @@ export const ManifestPanel: React.FC<ManifestPanelProps> = ({
   strategy,
   applyCompression,
   snapshots,
+  unitSystem,
   onSaveSnapshot,
   onLoadSnapshot,
   onDeleteSnapshot,
@@ -178,9 +188,11 @@ export const ManifestPanel: React.FC<ManifestPanelProps> = ({
           {bag.name} — Packing Sheet
         </div>
         <div className="font-mono text-[11px] text-slate-600">
-          {effOuter.x}×{effOuter.y}×{effOuter.z} cm outer
-          {(bag.bulgeAllowanceCm ?? 0) > 0 ? ` (incl. ${bag.bulgeAllowanceCm} cm bulge)` : ''} ·{' '}
-          {metrics.utilizationPct}% used · {(metrics.totalWeightG / 1000).toFixed(2)} kg total ·{' '}
+          {formatLengthTriplet(effOuter.x, effOuter.y, effOuter.z, unitSystem)} outer
+          {(bag.bulgeAllowanceCm ?? 0) > 0
+            ? ` (incl. ${formatLengthCompact(bag.bulgeAllowanceCm ?? 0, unitSystem)} bulge)`
+            : ''}{' '}
+          · {metrics.utilizationPct}% used · {formatTotalWeight(metrics.totalWeightG, unitSystem, 2)} total ·{' '}
           Modeled balance {metrics.balanceScorePct}%
         </div>
         {printSnapshotUrl && (
@@ -313,14 +325,14 @@ export const ManifestPanel: React.FC<ManifestPanelProps> = ({
                         {pl.packOrder}. {item.name}
                       </span>
                       <span className="font-mono tabular-nums text-[10px] text-slate-500 shrink-0">
-                        {item.weightG}g
+                        {formatItemWeight(item.weightG, unitSystem)}
                       </span>
                     </div>
                     <div className="text-[11px] text-slate-500 mt-0.5 truncate">
                       {pocket?.name ?? 'Main'}
                       <span aria-hidden="true" className="mx-1.5">·</span>
                       <span className="font-mono tabular-nums">
-                        {pl.size.x}×{pl.size.y}×{pl.size.z} cm
+                        {formatLengthTriplet(pl.size.x, pl.size.y, pl.size.z, unitSystem)}
                       </span>
                       {pl.compressed && (
                         <>
@@ -344,12 +356,12 @@ export const ManifestPanel: React.FC<ManifestPanelProps> = ({
             <Plane className="w-3.5 h-3.5 text-slate-500" /> Airline compliance
           </h3>
           <span className="font-mono tabular-nums text-[10px] text-slate-500">
-            {effOuter.x}×{effOuter.y}×{effOuter.z} cm
+            {formatLengthTriplet(effOuter.x, effOuter.y, effOuter.z, unitSystem)}
           </span>
         </div>
         {(bag.bulgeAllowanceCm ?? 0) > 0 && (
           <p className="text-[10px] text-slate-500">
-            Includes +{bag.bulgeAllowanceCm} cm soft-bag bulge allowance on depth.
+            Includes +{formatLengthCompact(bag.bulgeAllowanceCm ?? 0, unitSystem)} soft-bag bulge allowance on depth.
           </p>
         )}
         <div className="rounded-lg border border-slate-200 bg-white overflow-hidden divide-y divide-slate-100">
@@ -363,8 +375,15 @@ export const ManifestPanel: React.FC<ManifestPanelProps> = ({
               <div className="min-w-0 flex-1">
                 <div className="font-medium text-slate-800 truncate">{res.policy.carrier}</div>
                 <div className="font-mono tabular-nums text-[10px] text-slate-400">
-                  {res.policy.maxDimsCm.join('×')} cm
-                  {res.policy.maxWeightG !== null ? ` · ${(res.policy.maxWeightG / 1000).toFixed(0)} kg` : ''}
+                  {formatLengthTriplet(
+                    res.policy.maxDimsCm[0],
+                    res.policy.maxDimsCm[1],
+                    res.policy.maxDimsCm[2],
+                    unitSystem
+                  )}
+                  {res.policy.maxWeightG !== null
+                    ? ` · ${formatTotalWeight(res.policy.maxWeightG, unitSystem, 0)}`
+                    : ''}
                 </div>
               </div>
               <div className="text-right shrink-0 font-mono tabular-nums text-[10px]">
@@ -374,7 +393,7 @@ export const ManifestPanel: React.FC<ManifestPanelProps> = ({
                   <span className="text-red-600">
                     {!res.dimsPass ? 'Size' : ''}
                     {!res.dimsPass && !res.weightPass ? ' + ' : ''}
-                    {!res.weightPass ? `+${(res.weightOverG / 1000).toFixed(1)}kg` : ''}
+                    {!res.weightPass ? `+${formatTotalWeight(res.weightOverG, unitSystem, 1)}` : ''}
                   </span>
                 )}
               </div>
@@ -450,7 +469,7 @@ export const ManifestPanel: React.FC<ManifestPanelProps> = ({
                         {snap.balanceScorePct !== undefined ? `${snap.balanceScorePct}%` : '—'}
                       </td>
                       <td className="px-1 py-1.5 text-right font-mono tabular-nums text-slate-700 align-top whitespace-nowrap">
-                        {(snap.weightG / 1000).toFixed(1)}kg
+                        {formatTotalWeight(snap.weightG, unitSystem, 1)}
                       </td>
                       <td className="px-1 py-1.5 text-right align-top">
                         <button
@@ -515,8 +534,7 @@ export const ManifestPanel: React.FC<ManifestPanelProps> = ({
                   <div className="rounded bg-white border border-slate-200 py-1 px-1">
                     <div className="text-slate-400">Wt Δ</div>
                     <div className="font-semibold text-slate-800">
-                      {snapB.weightG - snapA.weightG >= 0 ? '+' : ''}
-                      {((snapB.weightG - snapA.weightG) / 1000).toFixed(2)}kg
+                      {formatSignedWeight(snapB.weightG - snapA.weightG, unitSystem, 2)}
                     </div>
                   </div>
                 </div>

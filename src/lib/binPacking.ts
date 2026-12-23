@@ -34,3 +34,8 @@ export {
 export { computeMetrics, getEmptyBagCenterOfMass } from './packing/metrics';
 export { compareStrategies, findNearestPocketId, run3DBinPacking } from './packing/solver';
 export { buildPackingCsv, buildPackingMarkdown } from './packing/export';
+export {
+  computePackingSuggestions,
+  type PackingSuggestion,
+  type PackingSuggestionKind,
+} from './packing/suggestions';

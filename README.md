@@ -268,9 +268,10 @@ The Express server (`server.ts`) serves both the API routes and the frontend (mo
             ├── gravity.ts             # Taper/shape-aware surface drop & exact-face clearance-aware auto-fix
             ├── metrics.ts             # Modeled global CoG (with custom emptyBagCog), utilization & pocket load
             ├── solver.ts              # Multi-start solver, shared candidate evaluator, relocation & comparison
+            ├── suggestions.ts         # Deterministic what-if fixes for unpacked or overweight loads
             ├── export.ts              # Markdown & CSV packing instruction builders
             └── __tests__/
-                └── packing.test.ts    # 44 automated unit, property, regression & performance tests
+                └── packing.test.ts    # 48 automated unit, property, regression & performance tests
 ```
 
 ---
@@ -299,7 +300,7 @@ APP_URL="http://localhost:3000"
 | `npm run build` | Builds the production frontend bundle into `dist/` |
 | `npm start` | Runs the production Express server (`node server.ts`) |
 | `npm run lint` | Runs TypeScript type checking (`tsc --noEmit`) |
-| `npm test` | Runs the automated packing engine, fit-realism, airline, persistence, drag-session, and server-guard suite (`44` tests) |
+| `npm test` | Runs the automated packing engine, fit-realism, units, suggestions, airline, persistence, drag-session, and server-guard suite (`48` tests) |
 | `npm run clean` | Removes build artifacts (`dist`, `server.js`) |
 
 ---
@@ -312,7 +313,7 @@ Run the test suite with:
 npm test
 ```
 
-The suite (`src/lib/packing/__tests__/packing.test.ts`) verifies **44** test cases across packing geometry, tapered openings, clearance buffers, shape checks, weight limits, airline compliance, trip templates, lock integrity, drag synchronization, persistence validation, server guards, and scale (`50` / `100` / `250` item instances):
+The suite (`src/lib/packing/__tests__/packing.test.ts`) verifies **48** test cases across packing geometry, tapered openings, clearance buffers, shape checks, weight limits, what-if suggestions, unit conversions, airline compliance, trip templates, lock integrity, drag synchronization, persistence validation, server guards, and scale (`50` / `100` / `250` item instances):
 
 - Exact fit, `0.1 cm` pocket overflow, face-touching clearance, `0.1 cm` overlap, diagonal upright cylinder/capsule vs. cylinder/box refinement, and approximate tapered pocket opening (`topTaperCm`) checks
 - Overlapping-pocket reporting, default exclusion (`excludedPocketIds`), cross-pocket collision prevention under `allowInvalidPockets: true`, and `clearanceBufferCm` auto-pack spacing

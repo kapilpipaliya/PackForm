@@ -22,6 +22,7 @@ import {
   Texture,
   TransformNode,
   Vector3,
+  VertexData,
 } from '@babylonjs/core';
 import { Box, Compass, Layers } from 'lucide-react';
 import type {
@@ -33,7 +34,15 @@ import type {
   PocketSpec,
   Vec3,
 } from '../types/packing';
-import { findNearestPocketId } from '../lib/binPacking';
+import {
+  boxGapDistance,
+  findNearestPocketId,
+  getBagEffectiveOuterDimensions,
+  getBoxFromPlacement,
+  getPocketBounds,
+  getPocketTaperedBoundsAtY,
+} from '../lib/binPacking';
+import { formatItemWeight, formatLength, type UnitSystem } from '../lib/units';
 
 export type CameraPreset = 'iso' | 'front' | 'top' | 'side';
 
@@ -59,6 +68,7 @@ interface BabylonViewportProps {
   cameraPresetRequest: { preset: CameraPreset; seq: number } | null;
   cutawayRatio?: number; // 0 = off, 0.05..0.95 = slice from front toward back
   showLabels?: boolean;
+  unitSystem?: UnitSystem;
   captureRef?: React.MutableRefObject<(() => string | null) | null>;
 }
 
@@ -179,6 +189,136 @@ function createWireBoxLines(
   return mesh;
 }
 
+function createDashedWireBoxLines(
+  name: string,
+  w: number,
+  h: number,
+  d: number,
+  color: Color3,
+  scene: Scene,
+  alpha = 0.7,
+  dashLen = 1.6,
+  gapLen = 1.1
+): LinesMesh {
+  const hw = w / 2;
+  const hh = h / 2;
+  const hd = d / 2;
+  const edges: Array<[Vector3, Vector3]> = [
+    [new Vector3(-hw, -hh, -hd), new Vector3(hw, -hh, -hd)],
+    [new Vector3(hw, -hh, -hd), new Vector3(hw, -hh, hd)],
+    [new Vector3(hw, -hh, hd), new Vector3(-hw, -hh, hd)],
+    [new Vector3(-hw, -hh, hd), new Vector3(-hw, -hh, -hd)],
+    [new Vector3(-hw, hh, -hd), new Vector3(hw, hh, -hd)],
+    [new Vector3(hw, hh, -hd), new Vector3(hw, hh, hd)],
+    [new Vector3(hw, hh, hd), new Vector3(-hw, hh, hd)],
+    [new Vector3(-hw, hh, hd), new Vector3(-hw, hh, -hd)],
+    [new Vector3(-hw, -hh, -hd), new Vector3(-hw, hh, -hd)],
+    [new Vector3(hw, -hh, -hd), new Vector3(hw, hh, -hd)],
+    [new Vector3(hw, -hh, hd), new Vector3(hw, hh, hd)],
+    [new Vector3(-hw, -hh, hd), new Vector3(-hw, hh, hd)],
+  ];
+  const lines: Vector3[][] = [];
+  const step = dashLen + gapLen;
+  for (const [a, b] of edges) {
+    const dist = Vector3.Distance(a, b);
+    const dir = b.subtract(a).normalize();
+    for (let t = 0; t < dist; t += step) {
+      const end = Math.min(dist, t + dashLen);
+      lines.push([a.add(dir.scale(t)), a.add(dir.scale(end))]);
+    }
+  }
+  const mesh = MeshBuilder.CreateLineSystem(name, { lines }, scene);
+  mesh.color = color;
+  mesh.alpha = alpha;
+  mesh.isPickable = false;
+  return mesh;
+}
+
+function createTaperedPocketWireLines(
+  name: string,
+  bw: number,
+  bd: number,
+  tw: number,
+  td: number,
+  h: number,
+  color: Color3,
+  scene: Scene,
+  alpha = 0.85
+): LinesMesh {
+  const hbw = bw / 2;
+  const hbd = bd / 2;
+  const htw = tw / 2;
+  const htd = td / 2;
+  const hh = h / 2;
+  const lines = [
+    // Bottom base
+    [new Vector3(-hbw, -hh, -hbd), new Vector3(hbw, -hh, -hbd)],
+    [new Vector3(hbw, -hh, -hbd), new Vector3(hbw, -hh, hbd)],
+    [new Vector3(hbw, -hh, hbd), new Vector3(-hbw, -hh, hbd)],
+    [new Vector3(-hbw, -hh, hbd), new Vector3(-hbw, -hh, -hbd)],
+    // Top tapered opening
+    [new Vector3(-htw, hh, -htd), new Vector3(htw, hh, -htd)],
+    [new Vector3(htw, hh, -htd), new Vector3(htw, hh, htd)],
+    [new Vector3(htw, hh, htd), new Vector3(-htw, hh, htd)],
+    [new Vector3(-htw, hh, htd), new Vector3(-htw, hh, -htd)],
+    // Sloped corner walls
+    [new Vector3(-hbw, -hh, -hbd), new Vector3(-htw, hh, -htd)],
+    [new Vector3(hbw, -hh, -hbd), new Vector3(htw, hh, -htd)],
+    [new Vector3(hbw, -hh, hbd), new Vector3(htw, hh, htd)],
+    [new Vector3(-hbw, -hh, hbd), new Vector3(-htw, hh, htd)],
+  ];
+  const mesh = MeshBuilder.CreateLineSystem(name, { lines }, scene);
+  mesh.color = color;
+  mesh.alpha = alpha;
+  mesh.isPickable = false;
+  return mesh;
+}
+
+function createTaperedPocketShellMesh(
+  name: string,
+  bw: number,
+  bd: number,
+  tw: number,
+  td: number,
+  h: number,
+  scene: Scene
+): Mesh {
+  const hbw = bw / 2;
+  const hbd = bd / 2;
+  const htw = tw / 2;
+  const htd = td / 2;
+  const hh = h / 2;
+  const positions = [
+    // Bottom (0..3)
+    -hbw, -hh, -hbd,
+    hbw, -hh, -hbd,
+    hbw, -hh, hbd,
+    -hbw, -hh, hbd,
+    // Top (4..7)
+    -htw, hh, -htd,
+    htw, hh, -htd,
+    htw, hh, htd,
+    -htw, hh, htd,
+  ];
+  const indices = [
+    0, 1, 2, 0, 2, 3, // bottom
+    4, 6, 5, 4, 7, 6, // top
+    0, 5, 1, 0, 4, 5, // back
+    2, 7, 3, 2, 6, 7, // front
+    0, 3, 7, 0, 7, 4, // left
+    1, 5, 6, 1, 6, 2, // right
+  ];
+  const normals: number[] = [];
+  VertexData.ComputeNormals(positions, indices, normals);
+  const mesh = new Mesh(name, scene);
+  const vd = new VertexData();
+  vd.positions = positions;
+  vd.indices = indices;
+  vd.normals = normals;
+  vd.applyToMesh(mesh);
+  return mesh;
+}
+
 export const BabylonViewport: React.FC<BabylonViewportProps> = ({
   bag,
   items,
@@ -201,9 +341,11 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
   cameraPresetRequest,
   cutawayRatio = 0,
   showLabels = false,
+  unitSystem = 'metric',
   captureRef,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const dragHudRef = useRef<HTMLDivElement | null>(null);
   const labelNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const labelStateRef = useRef({
     showLabels,
@@ -212,6 +354,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
     bag,
     explodeAmount,
     playbackStepLimit,
+    unitSystem,
   });
   labelStateRef.current = {
     showLabels,
@@ -220,6 +363,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
     bag,
     explodeAmount,
     playbackStepLimit,
+    unitSystem,
   };
   const [webglError, setWebglError] = useState<string | null>(null);
   const [shiftHeld, setShiftHeld] = useState(false);
@@ -231,6 +375,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
   const bagRootRef = useRef<TransformNode | null>(null);
   const itemsRootRef = useRef<TransformNode | null>(null);
   const overlayRootRef = useRef<TransformNode | null>(null);
+  const dragGuidesRootRef = useRef<TransformNode | null>(null);
   const cogRootRef = useRef<TransformNode | null>(null);
 
   // Camera target lerp state
@@ -249,6 +394,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
     onDragEnd,
     snapToGrid,
     explodeAmount,
+    unitSystem,
   });
   callbacksRef.current = {
     bag,
@@ -257,6 +403,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
     onDragEnd,
     snapToGrid,
     explodeAmount,
+    unitSystem,
   };
 
   const dragBehaviorsRef = useRef<Map<string, PointerDragBehavior>>(new Map());
@@ -383,6 +530,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
     bagRootRef.current = new TransformNode('bagRoot', scene);
     itemsRootRef.current = new TransformNode('itemsRoot', scene);
     overlayRootRef.current = new TransformNode('overlayRoot', scene);
+    dragGuidesRootRef.current = new TransformNode('dragGuidesRoot', scene);
     cogRootRef.current = new TransformNode('cogRoot', scene);
 
     // Click empty background to deselect
@@ -528,10 +676,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
               continue;
             }
 
-            const wtText =
-              item.weightG >= 1000
-                ? `${(item.weightG / 1000).toFixed(1)}kg`
-                : `${item.weightG}g`;
+            const wtText = formatItemWeight(item.weightG, ls.unitSystem);
 
             ctx.font = nameFont;
             const nameW = ctx.measureText(item.name).width;
@@ -677,6 +822,25 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
     shellWire.position = new Vector3(0, bag.height / 2, 0);
     shellWire.parent = bagRoot;
 
+    // Optional soft-bag bulge envelope wireframe (depth expands outward on +Z front face)
+    const bulge = Math.max(0, bag.bulgeAllowanceCm ?? 0);
+    if (bulge > 0.05) {
+      const effOuter = getBagEffectiveOuterDimensions(bag);
+      const bulgeWire = createDashedWireBoxLines(
+        'bagBulgeWire',
+        effOuter.x,
+        effOuter.y,
+        effOuter.z,
+        new Color3(0.85, 0.47, 0.02),
+        scene,
+        xrayMode ? 0.45 : 0.72,
+        1.5,
+        1.0
+      );
+      bulgeWire.position = new Vector3(0, bag.height / 2, bulge / 2);
+      bulgeWire.parent = bagRoot;
+    }
+
     // Optional uploaded bag photo decal on the front face
     if (bag.photoUrl && showBagPhoto) {
       let tex = photoTexCacheRef.current.get(bag.photoUrl);
@@ -750,11 +914,28 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
         pocket.offsetZ + exp.z
       );
 
-      const cavity = MeshBuilder.CreateBox(
-        `pocket_${pocket.id}`,
-        { width: pocket.width, height: pocket.height, depth: pocket.depth },
-        scene
-      );
+      const taper = Math.max(0, Math.min(pocket.width - 2, pocket.depth - 2, pocket.topTaperCm ?? 0));
+      const topBounds =
+        taper > 0.05 ? getPocketTaperedBoundsAtY(pocket, pocket.offsetY + pocket.height) : null;
+      const topW = topBounds ? topBounds.maxX - topBounds.minX : pocket.width;
+      const topD = topBounds ? topBounds.maxZ - topBounds.minZ : pocket.depth;
+
+      const cavity =
+        taper > 0.05
+          ? createTaperedPocketShellMesh(
+              `pocket_${pocket.id}`,
+              pocket.width,
+              pocket.depth,
+              topW,
+              topD,
+              pocket.height,
+              scene
+            )
+          : MeshBuilder.CreateBox(
+              `pocket_${pocket.id}`,
+              { width: pocket.width, height: pocket.height, depth: pocket.depth },
+              scene
+            );
       cavity.position = pCenter;
       cavity.isPickable = false;
       cavity.parent = bagRoot;
@@ -767,15 +948,28 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
       cMat.backFaceCulling = false;
       cavity.material = cMat;
 
-      const wire = createWireBoxLines(
-        `pocketWire_${pocket.id}`,
-        pocket.width,
-        pocket.height,
-        pocket.depth,
-        baseColor,
-        scene,
-        hasViolation ? 0.95 : isFocused ? 0.9 : 0.55
-      );
+      const wire =
+        taper > 0.05
+          ? createTaperedPocketWireLines(
+              `pocketWire_${pocket.id}`,
+              pocket.width,
+              pocket.depth,
+              topW,
+              topD,
+              pocket.height,
+              baseColor,
+              scene,
+              hasViolation ? 0.95 : isFocused ? 0.92 : 0.68
+            )
+          : createWireBoxLines(
+              `pocketWire_${pocket.id}`,
+              pocket.width,
+              pocket.height,
+              pocket.depth,
+              baseColor,
+              scene,
+              hasViolation ? 0.95 : isFocused ? 0.9 : 0.55
+            );
       wire.position = pCenter;
       wire.parent = bagRoot;
 
@@ -973,6 +1167,89 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
               ? (mesh.metadata?.pocketId as string) || curBag.pockets[0]?.id || 'main'
               : findNearestPocketId({ x: bx, y: by, z: bz }, curBag);
 
+          // Imperative real-time snap/alignment guides (zero React re-renders during drag)
+          const gRoot = dragGuidesRootRef.current;
+          const activePocket = curBag.pockets.find((p) => p.id === newPocketId);
+          if (gRoot && activePocket) {
+            gRoot.getChildren().forEach((c) => c.dispose(false, true));
+            const gExp = getPocketExplodeOffset(activePocket, curBag, expAmt);
+            const pb = getPocketBounds(activePocket);
+            const hx = (mesh.metadata?.halfX as number) || 1;
+            const hz = (mesh.metadata?.halfZ as number) || 1;
+
+            const floorY = pb.minY + gExp.y;
+            const curY = by + gExp.y;
+            const curX = bx + gExp.x;
+            const curZ = bz + gExp.z;
+
+            // Vertical plumb down to pocket floor
+            const plumb = MeshBuilder.CreateLines(
+              'dragPlumb',
+              {
+                points: [
+                  new Vector3(curX, curY - halfY, curZ),
+                  new Vector3(curX, floorY, curZ),
+                ],
+              },
+              scene
+            );
+            plumb.color = new Color3(0.92, 0.35, 0.05);
+            plumb.alpha = 0.85;
+            plumb.isPickable = false;
+            plumb.parent = gRoot;
+
+            const leftGap = bx - hx - pb.minX;
+            const rightGap = pb.maxX - (bx + hx);
+            const backGap = bz - hz - pb.minZ;
+            const frontGap = pb.maxZ - (bz + hz);
+            const flushX = Math.abs(leftGap) <= 0.4 || Math.abs(rightGap) <= 0.4;
+            const flushZ = Math.abs(backGap) <= 0.4 || Math.abs(frontGap) <= 0.4;
+
+            const xGuide = MeshBuilder.CreateLines(
+              'dragGuideX',
+              {
+                points: [
+                  new Vector3(pb.minX + gExp.x, curY, curZ),
+                  new Vector3(pb.maxX + gExp.x, curY, curZ),
+                ],
+              },
+              scene
+            );
+            xGuide.color = flushX ? new Color3(0.92, 0.35, 0.05) : new Color3(0.39, 0.45, 0.55);
+            xGuide.alpha = flushX ? 0.95 : 0.45;
+            xGuide.isPickable = false;
+            xGuide.parent = gRoot;
+
+            const zGuide = MeshBuilder.CreateLines(
+              'dragGuideZ',
+              {
+                points: [
+                  new Vector3(curX, curY, pb.minZ + gExp.z),
+                  new Vector3(curX, curY, pb.maxZ + gExp.z),
+                ],
+              },
+              scene
+            );
+            zGuide.color = flushZ ? new Color3(0.92, 0.35, 0.05) : new Color3(0.39, 0.45, 0.55);
+            zGuide.alpha = flushZ ? 0.95 : 0.45;
+            zGuide.isPickable = false;
+            zGuide.parent = gRoot;
+
+            if (dragHudRef.current) {
+              const u = callbacksRef.current.unitSystem;
+              const clearY = Math.max(0, by - halfY - pb.minY);
+              const nearestWall = Math.min(
+                Math.abs(leftGap),
+                Math.abs(rightGap),
+                Math.abs(backGap),
+                Math.abs(frontGap)
+              );
+              const snapNote = flushX || flushZ ? ' · Wall snap' : '';
+              dragHudRef.current.style.opacity = '1';
+              dragHudRef.current.textContent = `${activePocket.name} · H ${formatLength(clearY, u)} · Wall ${formatLength(nearestWall, u)}${snapNote}`;
+            }
+          }
+
           // rAF-throttle parent state/collision recomputation while keeping mesh GPU drag instant
           pendingDragRef.current = {
             instanceId: pl.instanceId,
@@ -999,6 +1276,12 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
           if (dragRafRef.current !== null) {
             cancelAnimationFrame(dragRafRef.current);
             dragRafRef.current = null;
+          }
+          if (dragGuidesRootRef.current) {
+            dragGuidesRootRef.current.getChildren().forEach((c) => c.dispose(false, true));
+          }
+          if (dragHudRef.current) {
+            dragHudRef.current.style.opacity = '0';
           }
           const pending = pendingDragRef.current;
           pendingDragRef.current = null;
@@ -1029,7 +1312,9 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
 
       // Sync latest drag metadata
       mesh.metadata.pocketId = pl.pocketId;
+      mesh.metadata.halfX = pl.size.x / 2;
       mesh.metadata.halfY = pl.size.y / 2;
+      mesh.metadata.halfZ = pl.size.z / 2;
 
       const bh = dragBehaviorsRef.current.get(pl.instanceId);
       if (bh && activeDragId !== pl.instanceId) {
@@ -1175,6 +1460,112 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
       link.isPickable = false;
       link.parent = overlayRoot;
     }
+
+    // Liquid <-> electronics hazard proximity dashed lines
+    for (const hw of collisions.hazardWarnings) {
+      const a = placementMap.get(hw.liquidInstanceId);
+      const b = placementMap.get(hw.sensitiveInstanceId);
+      if (!a || !b) continue;
+      if (
+        playbackStepLimit !== null &&
+        (a.packOrder > playbackStepLimit || b.packOrder > playbackStepLimit)
+      ) {
+        continue;
+      }
+      const ea = pocketMap.get(a.pocketId)
+        ? getPocketExplodeOffset(pocketMap.get(a.pocketId)!, bag, explodeAmount)
+        : Vector3.Zero();
+      const eb = pocketMap.get(b.pocketId)
+        ? getPocketExplodeOffset(pocketMap.get(b.pocketId)!, bag, explodeAmount)
+        : Vector3.Zero();
+      const pA = new Vector3(a.position.x + ea.x, a.position.y + ea.y, a.position.z + ea.z);
+      const pB = new Vector3(b.position.x + eb.x, b.position.y + eb.y, b.position.z + eb.z);
+      const hLine = MeshBuilder.CreateDashedLines(
+        `hazardLink_${hw.id}`,
+        { points: [pA, pB], dashSize: 0.9, gapSize: 0.55 },
+        scene
+      );
+      hLine.color = new Color3(0.95, 0.55, 0.05);
+      hLine.isPickable = false;
+      hLine.parent = overlayRoot;
+
+      const dotMat = new StandardMaterial(`hazardDotMat_${hw.id}`, scene);
+      dotMat.diffuseColor = new Color3(0.95, 0.55, 0.05);
+      dotMat.emissiveColor = new Color3(0.85, 0.4, 0.02);
+      const dMid = MeshBuilder.CreateSphere(`hazardMid_${hw.id}`, { diameter: 0.9, segments: 10 }, scene);
+      dMid.position = Vector3.Lerp(pA, pB, 0.5);
+      dMid.material = dotMat;
+      dMid.isPickable = false;
+      dMid.parent = overlayRoot;
+    }
+
+    // Selected item clearance buffer halo & nearest-neighbor spacing line
+    if (selectedInstanceId) {
+      const sel = placementMap.get(selectedInstanceId);
+      if (sel && (playbackStepLimit === null || sel.packOrder <= playbackStepLimit)) {
+        const sExp = pocketMap.get(sel.pocketId)
+          ? getPocketExplodeOffset(pocketMap.get(sel.pocketId)!, bag, explodeAmount)
+          : Vector3.Zero();
+        const clearance = Math.max(0, Math.min(2, bag.clearanceBufferCm ?? 0));
+        if (clearance > 0.05) {
+          const cWire = createDashedWireBoxLines(
+            `selClear_${sel.instanceId}`,
+            sel.size.x + clearance * 2,
+            sel.size.y + clearance * 2,
+            sel.size.z + clearance * 2,
+            new Color3(0.06, 0.46, 0.43),
+            scene,
+            0.55,
+            0.8,
+            0.6
+          );
+          cWire.position.set(sel.position.x + sExp.x, sel.position.y + sExp.y, sel.position.z + sExp.z);
+          cWire.parent = overlayRoot;
+        }
+
+        const selBox = getBoxFromPlacement(sel);
+        let nearest: PlacedItem | null = null;
+        let nearestGap = Infinity;
+        for (const other of placements) {
+          if (other.instanceId === sel.instanceId) continue;
+          if (playbackStepLimit !== null && other.packOrder > playbackStepLimit) continue;
+          const g = boxGapDistance(selBox, getBoxFromPlacement(other));
+          if (g < nearestGap) {
+            nearestGap = g;
+            nearest = other;
+          }
+        }
+        if (nearest && nearestGap > 0.05 && nearestGap <= 8) {
+          const oExp = pocketMap.get(nearest.pocketId)
+            ? getPocketExplodeOffset(pocketMap.get(nearest.pocketId)!, bag, explodeAmount)
+            : Vector3.Zero();
+          const nBox = getBoxFromPlacement(nearest);
+          const sCenter = new Vector3(sel.position.x, sel.position.y, sel.position.z);
+          const nCenter = new Vector3(nearest.position.x, nearest.position.y, nearest.position.z);
+          const pFrom = new Vector3(
+            Math.max(selBox.minX, Math.min(nCenter.x, selBox.maxX)) + sExp.x,
+            Math.max(selBox.minY, Math.min(nCenter.y, selBox.maxY)) + sExp.y,
+            Math.max(selBox.minZ, Math.min(nCenter.z, selBox.maxZ)) + sExp.z
+          );
+          const pTo = new Vector3(
+            Math.max(nBox.minX, Math.min(sCenter.x, nBox.maxX)) + oExp.x,
+            Math.max(nBox.minY, Math.min(sCenter.y, nBox.maxY)) + oExp.y,
+            Math.max(nBox.minZ, Math.min(sCenter.z, nBox.maxZ)) + oExp.z
+          );
+          const gapLine = MeshBuilder.CreateDashedLines(
+            `spacingLine_${sel.instanceId}`,
+            { points: [pFrom, pTo], dashSize: 0.45, gapSize: 0.35 },
+            scene
+          );
+          gapLine.color =
+            clearance > 0 && nearestGap < clearance - 0.05
+              ? new Color3(0.85, 0.47, 0.02)
+              : new Color3(0.28, 0.34, 0.42);
+          gapLine.isPickable = false;
+          gapLine.parent = overlayRoot;
+        }
+      }
+    }
   }, [collisions, placements, bag, explodeAmount, playbackStepLimit, selectedInstanceId]);
 
   // Center of Gravity plumb marker
@@ -1248,6 +1639,11 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
         className="w-full h-full block outline-none touch-none"
         aria-label="Interactive 3D bag packing viewport rendered with Babylon.js"
       />
+      <div
+        ref={dragHudRef}
+        style={{ opacity: 0 }}
+        className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 rounded-md bg-slate-900/90 text-white px-2.5 py-1 font-mono tabular-nums text-[11px] shadow-md transition-opacity whitespace-nowrap"
+      />
       {showLabels && (
         <div className="pointer-events-none absolute inset-0 overflow-hidden">
           {placements.map((pl) => {
@@ -1265,7 +1661,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
               >
                 <span className="font-medium">{it.name}</span>
                 <span className="font-mono tabular-nums text-slate-500 ml-1">
-                  {it.weightG >= 1000 ? `${(it.weightG / 1000).toFixed(1)}kg` : `${it.weightG}g`}
+                  {formatItemWeight(it.weightG, unitSystem)}
                 </span>
               </div>
             );

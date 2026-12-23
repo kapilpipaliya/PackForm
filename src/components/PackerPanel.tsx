@@ -6,6 +6,7 @@ import {
   Pause,
   Play,
   RotateCcw,
+  Sparkles,
 } from 'lucide-react';
 import type {
   BagSpec,
@@ -14,11 +15,24 @@ import type {
   PackingStrategy,
   StrategyComparisonEntry,
 } from '../types/packing';
+import type { PackingSuggestion } from '../lib/binPacking';
+import {
+  formatItemWeight,
+  formatLength,
+  formatLengthCompact,
+  formatLengthTriplet,
+  formatTotalWeight,
+  formatVolume,
+  lenUnit,
+  toDisplayLength,
+  type UnitSystem,
+} from '../lib/units';
 
 interface PackerPanelProps {
   bag: BagSpec;
   strategy: PackingStrategy;
   strategyComparison: StrategyComparisonEntry[];
+  suggestions: PackingSuggestion[];
   applyCompression: boolean;
   snapToGrid: boolean;
   metrics: PackingMetrics;
@@ -27,7 +41,9 @@ interface PackerPanelProps {
   totalPlaced: number;
   playbackStepLimit: number | null;
   isPlayingSequence: boolean;
+  unitSystem: UnitSystem;
   onChangeStrategy: (s: PackingStrategy) => void;
+  onApplySuggestion: (suggestion: PackingSuggestion) => void;
   onRefreshComparison?: () => void;
   comparisonStale?: boolean;
   onToggleCompression: (v: boolean) => void;
@@ -61,6 +77,7 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
   bag,
   strategy,
   strategyComparison,
+  suggestions,
   applyCompression,
   snapToGrid,
   metrics,
@@ -69,7 +86,9 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
   totalPlaced,
   playbackStepLimit,
   isPlayingSequence,
+  unitSystem,
   onChangeStrategy,
+  onApplySuggestion,
   onRefreshComparison,
   comparisonStale,
   onToggleCompression,
@@ -131,7 +150,7 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
             />
           </label>
           <label className="flex items-center justify-between gap-2 text-xs text-slate-700">
-            <span>Snap drag to 0.5 cm grid</span>
+            <span>Snap drag to {formatLengthCompact(0.5, unitSystem, 1)} grid</span>
             <input
               type="checkbox"
               checked={snapToGrid}
@@ -288,7 +307,7 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
               {metrics.utilizationPct}%
             </div>
             <div className="font-mono tabular-nums text-[10px] text-slate-400">
-              {metrics.packedVolumeLiters.toFixed(1)} / {metrics.totalCapacityLiters.toFixed(1)} L
+              {formatVolume(metrics.packedVolumeLiters, unitSystem)} / {formatVolume(metrics.totalCapacityLiters, unitSystem)}
             </div>
           </div>
           <div>
@@ -298,10 +317,10 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
                 overweight ? 'text-red-600' : 'text-slate-900'
               }`}
             >
-              {(metrics.totalWeightG / 1000).toFixed(2)} kg
+              {formatTotalWeight(metrics.totalWeightG, unitSystem, 2)}
             </div>
             <div className="font-mono tabular-nums text-[10px] text-slate-400">
-              max {(bag.maxWeightG / 1000).toFixed(1)} kg
+              max {formatTotalWeight(bag.maxWeightG, unitSystem, 1)}
             </div>
           </div>
         </div>
@@ -340,9 +359,10 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
             </div>
             <div className="font-mono tabular-nums text-[11px] text-slate-500">
               X {metrics.cogCm.x >= 0 ? '+' : ''}
-              {metrics.cogCm.x.toFixed(1)} · Y {metrics.cogCm.y.toFixed(1)} · Z{' '}
+              {toDisplayLength(metrics.cogCm.x, unitSystem, 1).toFixed(1)} · Y{' '}
+              {toDisplayLength(metrics.cogCm.y, unitSystem, 1).toFixed(1)} · Z{' '}
               {metrics.cogCm.z >= 0 ? '+' : ''}
-              {metrics.cogCm.z.toFixed(1)} cm
+              {toDisplayLength(metrics.cogCm.z, unitSystem, 1).toFixed(1)} {lenUnit(unitSystem)}
             </div>
             <p className="text-[11px] text-slate-500 leading-snug">
               {bag.emptyBagCog
@@ -367,7 +387,7 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
               <div className="flex items-baseline justify-between gap-2 text-xs">
                 <span className="font-medium text-slate-800 truncate">{pm.name}</span>
                 <span className="font-mono tabular-nums text-[11px] text-slate-500 shrink-0">
-                  {pm.utilizationPct}% · {(pm.weightG / 1000).toFixed(2)} kg
+                  {pm.utilizationPct}% · {formatTotalWeight(pm.weightG, unitSystem, 2)}
                 </span>
               </div>
               <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
@@ -424,7 +444,7 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
                     {pair.crossPocket ? ' (cross-pocket)' : ''}
                   </div>
                   <div className="font-mono tabular-nums text-[10px] text-red-600 mt-0.5">
-                    {pair.overlapX}×{pair.overlapY}×{pair.overlapZ} cm overlap
+                    {formatLengthTriplet(pair.overlapX, pair.overlapY, pair.overlapZ, unitSystem)} overlap
                   </div>
                 </div>
               </div>
@@ -441,7 +461,7 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
                     {b.scope === 'bag_envelope' ? 'bag interior' : b.pocketName}
                   </div>
                   <div className="font-mono tabular-nums text-[10px] text-red-600 mt-0.5">
-                    +{b.maxOverflowCm} cm ({b.axes.join(', ')})
+                    +{formatLength(b.maxOverflowCm, unitSystem)} ({b.axes.join(', ')})
                   </div>
                 </div>
               </div>
@@ -454,7 +474,7 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
                 <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
                 <div className="min-w-0">
                   <div className="font-medium leading-snug">
-                    {fv.heavyItemName} ({fv.heavyWeightG}g) rests on fragile {fv.fragileItemName}
+                    {fv.heavyItemName} ({formatItemWeight(fv.heavyWeightG, unitSystem)}) rests on fragile {fv.fragileItemName}
                   </div>
                 </div>
               </div>
@@ -501,7 +521,9 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
               >
                 <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
                 <div className="min-w-0 leading-snug">
-                  {collisions.weightLimitViolation.message}
+                  {collisions.weightLimitViolation.kind === 'max_weight'
+                    ? `Total weight ${formatTotalWeight(collisions.weightLimitViolation.totalWeightG, unitSystem)} exceeds max ${formatTotalWeight(collisions.weightLimitViolation.limitG, unitSystem)} (+${formatTotalWeight(collisions.weightLimitViolation.overByG, unitSystem)}).`
+                    : `Total weight ${formatTotalWeight(collisions.weightLimitViolation.totalWeightG, unitSystem)} exceeds target ${formatTotalWeight(collisions.weightLimitViolation.limitG, unitSystem)} (+${formatTotalWeight(collisions.weightLimitViolation.overByG, unitSystem)}).`}
                 </div>
               </div>
             )}
@@ -513,7 +535,7 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
                 <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
                 <div className="min-w-0 leading-snug">
                   Liquid <span className="font-medium">{hw.liquidItemName}</span> is{' '}
-                  <span className="font-mono tabular-nums">{hw.distanceCm} cm</span> from{' '}
+                  <span className="font-mono tabular-nums">{formatLength(hw.distanceCm, unitSystem)}</span> from{' '}
                   <span className="font-medium">{hw.sensitiveItemName}</span> in {hw.pocketName}
                 </div>
               </div>
@@ -521,6 +543,42 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
           </div>
         )}
       </section>
+
+      {/* What-if fixes for unpacked or overweight gear */}
+      {suggestions.length > 0 && (
+        <section className="pt-4 border-t border-slate-200 space-y-2">
+          <div className="flex items-center gap-1.5">
+            <Sparkles className="w-3.5 h-3.5 text-[#EA580C]" />
+            <h3 className="text-[13px] font-semibold text-slate-900">What-if fixes</h3>
+          </div>
+          <div className="space-y-1.5">
+            {suggestions.map((sg) => (
+              <div
+                key={sg.id}
+                className={`rounded-lg border px-2.5 py-2 flex items-start justify-between gap-2 text-xs ${
+                  sg.severity === 'critical'
+                    ? 'border-red-200 bg-red-50/70 text-red-900'
+                    : sg.severity === 'warning'
+                    ? 'border-amber-200 bg-amber-50/70 text-amber-900'
+                    : 'border-slate-200 bg-slate-50 text-slate-800'
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="font-semibold leading-snug">{sg.title}</div>
+                  <div className="text-[11px] opacity-80 leading-snug mt-0.5">{sg.detail}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onApplySuggestion(sg)}
+                  className="px-2 py-1 rounded-md bg-white border border-slate-200 text-[11px] font-semibold text-[#C2410C] hover:border-[#EA580C] whitespace-nowrap shrink-0"
+                >
+                  Apply
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   );
 };

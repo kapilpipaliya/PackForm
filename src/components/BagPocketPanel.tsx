@@ -4,6 +4,19 @@ import type { BagSpec, PocketSpec, PocketType } from '../types/packing';
 import { POCKET_COLORS } from '../data/presets';
 import { analyzePhotoWithAI } from '../lib/imageUtils';
 import { PhotoUploadZone } from './PhotoUploadZone';
+import { UnitNumberInput } from './UnitNumberInput';
+import {
+  formatLengthCompact,
+  formatLengthTriplet,
+  formatVolume,
+  fromDisplayLength,
+  fromDisplaySmallWeight,
+  lenUnit,
+  smallWtUnit,
+  toDisplayLength,
+  toDisplaySmallWeight,
+  type UnitSystem,
+} from '../lib/units';
 
 interface BagPocketPanelProps {
   bag: BagSpec;
@@ -11,6 +24,7 @@ interface BagPocketPanelProps {
   savedBags: BagSpec[];
   activePocketId: string | null;
   showBagPhoto: boolean;
+  unitSystem: UnitSystem;
   onToggleShowBagPhoto: () => void;
   onSelectPreset: (preset: BagSpec) => void;
   onUpdateBag: (nextBag: BagSpec, repack?: boolean) => void;
@@ -35,6 +49,7 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
   savedBags,
   activePocketId,
   showBagPhoto,
+  unitSystem,
   onToggleShowBagPhoto,
   onSelectPreset,
   onUpdateBag,
@@ -279,11 +294,11 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold truncate">{preset.name}</span>
                   <span className="font-mono tabular-nums text-[11px] text-slate-500 shrink-0">
-                    {cap.toFixed(1)} L
+                    {formatVolume(cap, unitSystem)}
                   </span>
                 </div>
                 <div className="font-mono tabular-nums text-[11px] text-slate-500 mt-0.5">
-                  {preset.width} × {preset.height} × {preset.depth} cm
+                  {formatLengthTriplet(preset.width, preset.height, preset.depth, unitSystem)}
                   <span aria-hidden="true" className="mx-1.5">·</span>
                   {preset.pockets.length} pockets
                 </div>
@@ -320,7 +335,7 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
                   >
                     <div className="text-xs font-medium text-slate-900 truncate">{sb.name}</div>
                     <div className="font-mono tabular-nums text-[10px] text-slate-500 mt-0.5">
-                      {sb.width}×{sb.height}×{sb.depth} cm · {cap.toFixed(1)} L
+                      {formatLengthTriplet(sb.width, sb.height, sb.depth, unitSystem)} · {formatVolume(cap, unitSystem)}
                     </div>
                   </button>
                   <button
@@ -344,7 +359,7 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
           <h3 className="text-[13px] font-semibold text-slate-900">Outer shell dimensions</h3>
           <div className="flex items-center gap-2 shrink-0">
             <span className="font-mono tabular-nums text-[11px] text-slate-500">
-              {totalPocketLiters.toFixed(1)} L
+              {formatVolume(totalPocketLiters, unitSystem)}
             </span>
             <button
               type="button"
@@ -381,74 +396,76 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
         />
 
         <div className="grid grid-cols-3 gap-2">
-          <DimensionField
-            label="Width (cm)"
+          <UnitNumberInput
+            label={`Width (${lenUnit(unitSystem)})`}
             value={bag.width}
+            toDisplay={(v) => toDisplayLength(v, unitSystem)}
+            fromDisplay={(v) => fromDisplayLength(v, unitSystem)}
             min={12}
             max={90}
-            onChange={(v) => updateBagDimensions({ width: v })}
+            step={unitSystem === 'imperial' ? 0.2 : 0.5}
+            onChange={(v) => v !== undefined && updateBagDimensions({ width: v })}
           />
-          <DimensionField
-            label="Height (cm)"
+          <UnitNumberInput
+            label={`Height (${lenUnit(unitSystem)})`}
             value={bag.height}
+            toDisplay={(v) => toDisplayLength(v, unitSystem)}
+            fromDisplay={(v) => fromDisplayLength(v, unitSystem)}
             min={12}
             max={95}
-            onChange={(v) => updateBagDimensions({ height: v })}
+            step={unitSystem === 'imperial' ? 0.2 : 0.5}
+            onChange={(v) => v !== undefined && updateBagDimensions({ height: v })}
           />
-          <DimensionField
-            label="Depth (cm)"
+          <UnitNumberInput
+            label={`Depth (${lenUnit(unitSystem)})`}
             value={bag.depth}
+            toDisplay={(v) => toDisplayLength(v, unitSystem)}
+            fromDisplay={(v) => fromDisplayLength(v, unitSystem)}
             min={8}
             max={45}
-            onChange={(v) => updateBagDimensions({ depth: v })}
+            step={unitSystem === 'imperial' ? 0.2 : 0.5}
+            onChange={(v) => v !== undefined && updateBagDimensions({ depth: v })}
           />
         </div>
 
         <div className="grid grid-cols-3 gap-1.5">
-          <DimensionField
-            label="Empty wt (g)"
+          <UnitNumberInput
+            label={`Empty wt (${smallWtUnit(unitSystem)})`}
             value={bag.emptyWeightG}
+            toDisplay={(v) => toDisplaySmallWeight(v, unitSystem)}
+            fromDisplay={(v) => fromDisplaySmallWeight(v, unitSystem)}
             min={100}
             max={8000}
-            step={50}
-            onChange={(v) => updateBagDimensions({ emptyWeightG: Math.round(v) })}
+            step={unitSystem === 'imperial' ? 1 : 50}
+            onChange={(v) => v !== undefined && updateBagDimensions({ emptyWeightG: Math.round(v) })}
           />
-          <DimensionField
-            label="Max load (g)"
+          <UnitNumberInput
+            label={`Max load (${smallWtUnit(unitSystem)})`}
             value={bag.maxWeightG}
+            toDisplay={(v) => toDisplaySmallWeight(v, unitSystem)}
+            fromDisplay={(v) => fromDisplaySmallWeight(v, unitSystem)}
             min={1000}
             max={35000}
-            step={250}
-            onChange={(v) => updateBagDimensions({ maxWeightG: Math.round(v) })}
+            step={unitSystem === 'imperial' ? 5 : 250}
+            onChange={(v) => v !== undefined && updateBagDimensions({ maxWeightG: Math.round(v) })}
           />
-          <label className="block">
-            <span className="text-[10px] text-slate-500 block leading-tight mb-0.5">
-              Target (g)
-            </span>
-            <input
-              type="number"
-              value={bag.preferredMaxWeightG ?? ''}
-              placeholder="Optional"
-              min={1000}
-              max={35000}
-              step={250}
-              onChange={(e) => {
-                const raw = e.target.value.trim();
-                if (!raw) {
-                  onUpdateBag({ ...bag, preferredMaxWeightG: undefined });
-                  return;
-                }
-                const parsed = parseFloat(raw);
-                if (Number.isFinite(parsed)) {
-                  onUpdateBag({
-                    ...bag,
-                    preferredMaxWeightG: Math.max(1000, Math.min(35000, Math.round(parsed))),
-                  });
-                }
-              }}
-              className="w-full rounded-md border border-slate-200 bg-white px-2 py-1 font-mono tabular-nums text-xs text-slate-900 placeholder:text-slate-300 focus:outline-none focus:border-[#EA580C]"
-            />
-          </label>
+          <UnitNumberInput
+            label={`Target (${smallWtUnit(unitSystem)})`}
+            value={bag.preferredMaxWeightG ?? Number.NaN}
+            allowEmpty
+            placeholder="Optional"
+            toDisplay={(v) => toDisplaySmallWeight(v, unitSystem)}
+            fromDisplay={(v) => fromDisplaySmallWeight(v, unitSystem)}
+            min={1000}
+            max={35000}
+            step={unitSystem === 'imperial' ? 5 : 250}
+            onChange={(v) =>
+              onUpdateBag({
+                ...bag,
+                preferredMaxWeightG: v === undefined ? undefined : Math.round(v),
+              })
+            }
+          />
         </div>
 
         <div className="pt-1 space-y-1">
@@ -522,13 +539,15 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
         </div>
 
         <div className="pt-1 grid grid-cols-2 gap-2">
-          <DimensionField
-            label="Bulge allowance (cm)"
+          <UnitNumberInput
+            label={`Bulge allowance (${lenUnit(unitSystem)})`}
             value={bag.bulgeAllowanceCm ?? 0}
+            toDisplay={(v) => toDisplayLength(v, unitSystem)}
+            fromDisplay={(v) => fromDisplayLength(v, unitSystem)}
             min={0}
             max={8}
-            step={0.5}
-            onChange={(v) => onUpdateBag({ ...bag, bulgeAllowanceCm: v })}
+            step={unitSystem === 'imperial' ? 0.2 : 0.5}
+            onChange={(v) => v !== undefined && onUpdateBag({ ...bag, bulgeAllowanceCm: v })}
           />
           <label className="block">
             <span className="text-[10px] text-slate-500 block leading-tight mb-0.5">
@@ -541,9 +560,9 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
               }
               className="w-full rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-900 focus:outline-none focus:border-[#EA580C]"
             >
-              <option value="0">Tight (0 cm)</option>
-              <option value="0.3">Standard (0.3 cm)</option>
-              <option value="0.8">Relaxed (0.8 cm)</option>
+              <option value="0">Tight ({formatLengthCompact(0, unitSystem, 0)})</option>
+              <option value="0.3">Standard ({formatLengthCompact(0.3, unitSystem, 2)})</option>
+              <option value="0.8">Relaxed ({formatLengthCompact(0.8, unitSystem, 1)})</option>
             </select>
           </label>
         </div>
@@ -616,7 +635,7 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
                     </span>
                   </button>
                   <span className="font-mono tabular-nums text-[11px] text-slate-500 shrink-0">
-                    {liters.toFixed(1)} L
+                    {formatVolume(liters, unitSystem)}
                   </span>
                   {bag.pockets.length > 1 && (
                     <button
@@ -669,65 +688,88 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
                     </div>
 
                     <div className="grid grid-cols-3 gap-1.5">
-                      <DimensionField
-                        label="W (cm)"
+                      <UnitNumberInput
+                        compact
+                        label={`W (${lenUnit(unitSystem)})`}
                         value={pocket.width}
+                        toDisplay={(v) => toDisplayLength(v, unitSystem)}
+                        fromDisplay={(v) => fromDisplayLength(v, unitSystem)}
                         min={4}
                         max={70}
-                        onChange={(v) => updatePocketField(pocket.id, { width: v })}
+                        step={unitSystem === 'imperial' ? 0.2 : 0.5}
+                        onChange={(v) => v !== undefined && updatePocketField(pocket.id, { width: v })}
                       />
-                      <DimensionField
-                        label="H (cm)"
+                      <UnitNumberInput
+                        compact
+                        label={`H (${lenUnit(unitSystem)})`}
                         value={pocket.height}
+                        toDisplay={(v) => toDisplayLength(v, unitSystem)}
+                        fromDisplay={(v) => fromDisplayLength(v, unitSystem)}
                         min={4}
                         max={80}
-                        onChange={(v) => updatePocketField(pocket.id, { height: v })}
+                        step={unitSystem === 'imperial' ? 0.2 : 0.5}
+                        onChange={(v) => v !== undefined && updatePocketField(pocket.id, { height: v })}
                       />
-                      <DimensionField
-                        label="D (cm)"
+                      <UnitNumberInput
+                        compact
+                        label={`D (${lenUnit(unitSystem)})`}
                         value={pocket.depth}
+                        toDisplay={(v) => toDisplayLength(v, unitSystem)}
+                        fromDisplay={(v) => fromDisplayLength(v, unitSystem)}
                         min={2}
                         max={40}
-                        onChange={(v) => updatePocketField(pocket.id, { depth: v })}
+                        step={unitSystem === 'imperial' ? 0.2 : 0.5}
+                        onChange={(v) => v !== undefined && updatePocketField(pocket.id, { depth: v })}
                       />
                     </div>
 
                     <div className="grid grid-cols-3 gap-1.5">
-                      <DimensionField
-                        label="Off X"
+                      <UnitNumberInput
+                        compact
+                        label={`Off X (${lenUnit(unitSystem)})`}
                         value={pocket.offsetX}
+                        toDisplay={(v) => toDisplayLength(v, unitSystem)}
+                        fromDisplay={(v) => fromDisplayLength(v, unitSystem)}
                         min={-40}
                         max={40}
-                        step={0.5}
-                        onChange={(v) => updatePocketField(pocket.id, { offsetX: v })}
+                        step={unitSystem === 'imperial' ? 0.2 : 0.5}
+                        onChange={(v) => v !== undefined && updatePocketField(pocket.id, { offsetX: v })}
                       />
-                      <DimensionField
-                        label="Base Y"
+                      <UnitNumberInput
+                        compact
+                        label={`Base Y (${lenUnit(unitSystem)})`}
                         value={pocket.offsetY}
+                        toDisplay={(v) => toDisplayLength(v, unitSystem)}
+                        fromDisplay={(v) => fromDisplayLength(v, unitSystem)}
                         min={0}
                         max={70}
-                        step={0.5}
-                        onChange={(v) => updatePocketField(pocket.id, { offsetY: v })}
+                        step={unitSystem === 'imperial' ? 0.2 : 0.5}
+                        onChange={(v) => v !== undefined && updatePocketField(pocket.id, { offsetY: v })}
                       />
-                      <DimensionField
-                        label="Off Z"
+                      <UnitNumberInput
+                        compact
+                        label={`Off Z (${lenUnit(unitSystem)})`}
                         value={pocket.offsetZ}
+                        toDisplay={(v) => toDisplayLength(v, unitSystem)}
+                        fromDisplay={(v) => fromDisplayLength(v, unitSystem)}
                         min={-30}
                         max={30}
-                        step={0.5}
-                        onChange={(v) => updatePocketField(pocket.id, { offsetZ: v })}
+                        step={unitSystem === 'imperial' ? 0.2 : 0.5}
+                        onChange={(v) => v !== undefined && updatePocketField(pocket.id, { offsetZ: v })}
                       />
                     </div>
 
                     <div className="space-y-1">
                       <div className="grid grid-cols-2 gap-2 items-end">
-                        <DimensionField
-                          label="Opening taper (approx, cm)"
+                        <UnitNumberInput
+                          label={`Opening taper (approx, ${lenUnit(unitSystem)})`}
                           value={pocket.topTaperCm ?? 0}
+                          toDisplay={(v) => toDisplayLength(v, unitSystem)}
+                          fromDisplay={(v) => fromDisplayLength(v, unitSystem)}
                           min={0}
                           max={Math.max(0, Math.min(pocket.width, pocket.depth) - 3)}
-                          step={0.5}
-                          onChange={(v) => updatePocketField(pocket.id, { topTaperCm: v })}
+                          step={unitSystem === 'imperial' ? 0.2 : 0.5}
+                          onChange={(v) => v !== undefined && updatePocketField(pocket.id, { topTaperCm: v })}
                         />
                         <label className="flex items-center gap-1.5 text-[11px] text-slate-600 pb-1.5 cursor-pointer select-none">
                           <input

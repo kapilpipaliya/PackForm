@@ -21,6 +21,18 @@ import { ITEM_COLORS } from '../data/presets';
 import { TRIP_TEMPLATES } from '../data/tripTemplates';
 import { analyzePhotoWithAI } from '../lib/imageUtils';
 import { PhotoUploadZone } from './PhotoUploadZone';
+import { UnitNumberInput } from './UnitNumberInput';
+import {
+  formatItemWeight,
+  formatLengthTriplet,
+  fromDisplayLength,
+  fromDisplaySmallWeight,
+  lenUnit,
+  smallWtUnit,
+  toDisplayLength,
+  toDisplaySmallWeight,
+  type UnitSystem,
+} from '../lib/units';
 
 interface ItemsPanelProps {
   bag: BagSpec;
@@ -29,6 +41,7 @@ interface ItemsPanelProps {
   placements: PlacedItem[];
   unpackedInstanceIds: string[];
   selectedInstanceId: string | null;
+  unitSystem: UnitSystem;
   onAddItems: (newItems: GearItem[]) => void;
   onReplaceItems: (nextItems: GearItem[], label: string) => void;
   onUpdateItem: (itemId: string, patch: Partial<GearItem>) => void;
@@ -65,6 +78,7 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
   placements,
   unpackedInstanceIds,
   selectedInstanceId,
+  unitSystem,
   onAddItems,
   onReplaceItems,
   onUpdateItem,
@@ -285,18 +299,51 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
               required
             />
             <div className="grid grid-cols-3 gap-1.5">
-              <MiniNum label="W (cm)" val={draft.width} set={(v) => setDraft({ ...draft, width: v })} />
-              <MiniNum label="H (cm)" val={draft.height} set={(v) => setDraft({ ...draft, height: v })} />
-              <MiniNum label="D (cm)" val={draft.depth} set={(v) => setDraft({ ...draft, depth: v })} />
+              <UnitNumberInput
+                compact
+                label={`W (${lenUnit(unitSystem)})`}
+                value={draft.width}
+                toDisplay={(v) => toDisplayLength(v, unitSystem)}
+                fromDisplay={(v) => fromDisplayLength(v, unitSystem)}
+                min={0.5}
+                max={70}
+                step={unitSystem === 'imperial' ? 0.2 : 0.5}
+                onChange={(v) => v !== undefined && setDraft({ ...draft, width: v })}
+              />
+              <UnitNumberInput
+                compact
+                label={`H (${lenUnit(unitSystem)})`}
+                value={draft.height}
+                toDisplay={(v) => toDisplayLength(v, unitSystem)}
+                fromDisplay={(v) => fromDisplayLength(v, unitSystem)}
+                min={0.5}
+                max={70}
+                step={unitSystem === 'imperial' ? 0.2 : 0.5}
+                onChange={(v) => v !== undefined && setDraft({ ...draft, height: v })}
+              />
+              <UnitNumberInput
+                compact
+                label={`D (${lenUnit(unitSystem)})`}
+                value={draft.depth}
+                toDisplay={(v) => toDisplayLength(v, unitSystem)}
+                fromDisplay={(v) => fromDisplayLength(v, unitSystem)}
+                min={0.5}
+                max={70}
+                step={unitSystem === 'imperial' ? 0.2 : 0.5}
+                onChange={(v) => v !== undefined && setDraft({ ...draft, depth: v })}
+              />
             </div>
             <div className="grid grid-cols-2 gap-1.5">
-              <MiniNum
-                label="Weight (g)"
-                val={draft.weightG}
+              <UnitNumberInput
+                compact
+                label={`Weight (${smallWtUnit(unitSystem)})`}
+                value={draft.weightG}
+                toDisplay={(v) => toDisplaySmallWeight(v, unitSystem)}
+                fromDisplay={(v) => fromDisplaySmallWeight(v, unitSystem)}
                 min={10}
                 max={15000}
-                step={25}
-                set={(v) => setDraft({ ...draft, weightG: Math.round(v) })}
+                step={unitSystem === 'imperial' ? 0.5 : 25}
+                onChange={(v) => v !== undefined && setDraft({ ...draft, weightG: Math.round(v) })}
               />
               <label className="block">
                 <span className="text-[10px] text-slate-500 block mb-0.5">Shape</span>
@@ -474,7 +521,8 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
                           )}
                         </div>
                         <div className="font-mono tabular-nums text-[10px] text-slate-500 truncate mt-0.5">
-                          {item.width}×{item.height}×{item.depth} cm · {item.weightG}g ·{' '}
+                          {formatLengthTriplet(item.width, item.height, item.depth, unitSystem)} ·{' '}
+                          {formatItemWeight(item.weightG, unitSystem)} ·{' '}
                           <span className={isAnyUnpacked ? 'text-amber-700 font-medium' : ''}>
                             {isAnyUnpacked ? 'Does not fit' : pocketName}
                           </span>
@@ -529,31 +577,52 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
                   {isExpanded && (
                     <div className="px-3 pb-3 pt-2 border-t border-slate-100 space-y-2.5">
                       <div className="grid grid-cols-3 gap-1.5">
-                        <MiniNum
-                          label="W (cm)"
-                          val={item.width}
-                          set={(v) => onUpdateItem(item.id, { width: v })}
+                        <UnitNumberInput
+                          compact
+                          label={`W (${lenUnit(unitSystem)})`}
+                          value={item.width}
+                          toDisplay={(v) => toDisplayLength(v, unitSystem)}
+                          fromDisplay={(v) => fromDisplayLength(v, unitSystem)}
+                          min={0.5}
+                          max={70}
+                          step={unitSystem === 'imperial' ? 0.2 : 0.5}
+                          onChange={(v) => v !== undefined && onUpdateItem(item.id, { width: v })}
                         />
-                        <MiniNum
-                          label="H (cm)"
-                          val={item.height}
-                          set={(v) => onUpdateItem(item.id, { height: v })}
+                        <UnitNumberInput
+                          compact
+                          label={`H (${lenUnit(unitSystem)})`}
+                          value={item.height}
+                          toDisplay={(v) => toDisplayLength(v, unitSystem)}
+                          fromDisplay={(v) => fromDisplayLength(v, unitSystem)}
+                          min={0.5}
+                          max={70}
+                          step={unitSystem === 'imperial' ? 0.2 : 0.5}
+                          onChange={(v) => v !== undefined && onUpdateItem(item.id, { height: v })}
                         />
-                        <MiniNum
-                          label="D (cm)"
-                          val={item.depth}
-                          set={(v) => onUpdateItem(item.id, { depth: v })}
+                        <UnitNumberInput
+                          compact
+                          label={`D (${lenUnit(unitSystem)})`}
+                          value={item.depth}
+                          toDisplay={(v) => toDisplayLength(v, unitSystem)}
+                          fromDisplay={(v) => fromDisplayLength(v, unitSystem)}
+                          min={0.5}
+                          max={70}
+                          step={unitSystem === 'imperial' ? 0.2 : 0.5}
+                          onChange={(v) => v !== undefined && onUpdateItem(item.id, { depth: v })}
                         />
                       </div>
 
                       <div className="grid grid-cols-3 gap-1.5">
-                        <MiniNum
-                          label="Weight (g)"
-                          val={item.weightG}
+                        <UnitNumberInput
+                          compact
+                          label={`Weight (${smallWtUnit(unitSystem)})`}
+                          value={item.weightG}
+                          toDisplay={(v) => toDisplaySmallWeight(v, unitSystem)}
+                          fromDisplay={(v) => fromDisplaySmallWeight(v, unitSystem)}
                           min={10}
                           max={15000}
-                          step={20}
-                          set={(v) => onUpdateItem(item.id, { weightG: Math.round(v) })}
+                          step={unitSystem === 'imperial' ? 0.5 : 20}
+                          onChange={(v) => v !== undefined && onUpdateItem(item.id, { weightG: Math.round(v) })}
                         />
                         <MiniNum
                           label="Qty"
@@ -746,7 +815,8 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
                       {libItem.name}
                     </div>
                     <div className="font-mono tabular-nums text-[10px] text-slate-500">
-                      {libItem.width}×{libItem.height}×{libItem.depth} cm · {libItem.weightG}g
+                      {formatLengthTriplet(libItem.width, libItem.height, libItem.depth, unitSystem)} ·{' '}
+                      {formatItemWeight(libItem.weightG, unitSystem)}
                       {libItem.measurementSource === 'user_confirmed' ? ' · Confirmed' : ''}
                     </div>
                   </div>
