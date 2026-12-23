@@ -4,10 +4,13 @@ import {
   BookmarkPlus,
   CheckSquare,
   Download,
+  FileSpreadsheet,
+  FileText,
   Printer,
   Square,
   Trash2,
 } from 'lucide-react';
+import { buildPackingCsv, buildPackingMarkdown } from '../lib/binPacking';
 import type {
   BagSpec,
   GearItem,
@@ -61,6 +64,17 @@ export const ManifestPanel: React.FC<ManifestPanelProps> = ({
     });
   };
 
+  const triggerDownload = (content: string, mime: string, suffix: string) => {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const slug = bag.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    a.href = url;
+    a.download = `${slug}-${suffix}`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const handleExportJson = () => {
     const payload = {
       exportedAt: new Date().toISOString(),
@@ -69,13 +83,17 @@ export const ManifestPanel: React.FC<ManifestPanelProps> = ({
       items,
       placements: ordered,
     };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${bag.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-packplan.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    triggerDownload(JSON.stringify(payload, null, 2), 'application/json', 'packplan.json');
+  };
+
+  const handleExportMarkdown = () => {
+    const md = buildPackingMarkdown(bag, items, ordered, metrics, unpackedInstanceIds);
+    triggerDownload(md, 'text/markdown;charset=utf-8', 'instructions.md');
+  };
+
+  const handleExportCsv = () => {
+    const csv = buildPackingCsv(bag, items, ordered);
+    triggerDownload(csv, 'text/csv;charset=utf-8', 'manifest.csv');
   };
 
   return (
@@ -88,18 +106,32 @@ export const ManifestPanel: React.FC<ManifestPanelProps> = ({
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={handleExportMarkdown}
+            className="inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-800 hover:bg-slate-50 transition-colors"
+          >
+            <FileText className="w-3.5 h-3.5" /> Markdown
+          </button>
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            className="inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-800 hover:bg-slate-50 transition-colors"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" /> CSV
+          </button>
           <button
             type="button"
             onClick={handleExportJson}
-            className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-800 hover:bg-slate-50 transition-colors"
+            className="inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-800 hover:bg-slate-50 transition-colors"
           >
-            <Download className="w-3.5 h-3.5" /> Export JSON
+            <Download className="w-3.5 h-3.5" /> JSON
           </button>
           <button
             type="button"
             onClick={() => window.print()}
-            className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-800 hover:bg-slate-50 transition-colors"
+            className="inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-800 hover:bg-slate-50 transition-colors"
           >
             <Printer className="w-3.5 h-3.5" /> Print sheet
           </button>
@@ -181,13 +213,13 @@ export const ManifestPanel: React.FC<ManifestPanelProps> = ({
         </div>
       </section>
 
-      {/* Saved snapshots */}
+      {/* Saved plan comparison */}
       <section className="space-y-2.5 pt-4 border-t border-slate-200">
-        <h3 className="text-[13px] font-semibold text-slate-900">Saved arrangements</h3>
+        <h3 className="text-[13px] font-semibold text-slate-900">Plan comparison</h3>
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            onSaveSnapshot(snapLabel.trim() || `Layout ${snapshots.length + 1}`);
+            onSaveSnapshot(snapLabel.trim() || `Plan ${snapshots.length + 1}`);
             setSnapLabel('');
           }}
           className="flex items-center gap-1.5"
@@ -209,36 +241,60 @@ export const ManifestPanel: React.FC<ManifestPanelProps> = ({
 
         {snapshots.length === 0 ? (
           <p className="text-[11px] text-slate-400">
-            Save alternative layouts to compare volume and weight balance locally.
+            Save alternative layouts to compare volume, balance, and weight side-by-side.
           </p>
         ) : (
-          <div className="space-y-1.5">
-            {snapshots.map((snap) => (
-              <div
-                key={snap.id}
-                className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-2"
-              >
-                <button
-                  type="button"
-                  onClick={() => onLoadSnapshot(snap)}
-                  className="min-w-0 flex-1 text-left"
-                >
-                  <div className="text-xs font-medium text-slate-900 truncate">{snap.label}</div>
-                  <div className="font-mono tabular-nums text-[10px] text-slate-500 mt-0.5">
-                    {snap.utilizationPct}% · {(snap.weightG / 1000).toFixed(2)} kg ·{' '}
-                    {snap.strategy}
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onDeleteSnapshot(snap.id)}
-                  aria-label={`Delete snapshot ${snap.label}`}
-                  className="p-1 text-slate-300 hover:text-red-600 shrink-0"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            ))}
+          <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
+            <table className="w-full text-[11px]">
+              <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                <tr>
+                  <th className="text-left font-medium px-2 py-1.5">Plan</th>
+                  <th className="text-right font-medium px-1 py-1.5">Vol</th>
+                  <th className="text-right font-medium px-1 py-1.5">Bal</th>
+                  <th className="text-right font-medium px-1 py-1.5">Wt</th>
+                  <th className="px-1.5 py-1.5" aria-label="Delete" />
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {snapshots.map((snap) => (
+                  <tr key={snap.id} className="hover:bg-slate-50">
+                    <td className="px-2 py-1.5 max-w-[120px]">
+                      <button
+                        type="button"
+                        onClick={() => onLoadSnapshot(snap)}
+                        className="text-left w-full min-w-0"
+                      >
+                        <div className="font-medium text-slate-900 truncate">{snap.label}</div>
+                        <div className="text-[10px] text-slate-400 truncate capitalize">
+                          {snap.strategy}
+                          {snap.packedCount !== undefined ? ` · ${snap.packedCount} pcs` : ''}
+                          {snap.validationStatus ? ` · ${snap.validationStatus}` : ''}
+                        </div>
+                      </button>
+                    </td>
+                    <td className="px-1 py-1.5 text-right font-mono tabular-nums text-slate-700 align-top">
+                      {snap.utilizationPct}%
+                    </td>
+                    <td className="px-1 py-1.5 text-right font-mono tabular-nums text-slate-700 align-top">
+                      {snap.balanceScorePct !== undefined ? `${snap.balanceScorePct}%` : '—'}
+                    </td>
+                    <td className="px-1 py-1.5 text-right font-mono tabular-nums text-slate-700 align-top whitespace-nowrap">
+                      {(snap.weightG / 1000).toFixed(1)}kg
+                    </td>
+                    <td className="px-1 py-1.5 text-right align-top">
+                      <button
+                        type="button"
+                        onClick={() => onDeleteSnapshot(snap.id)}
+                        aria-label={`Delete snapshot ${snap.label}`}
+                        className="p-0.5 text-slate-300 hover:text-red-600"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </section>

@@ -159,7 +159,7 @@ export const BAG_PRESETS: BagSpec[] = [
         type: 'side',
         external: true,
         width: 8,
-        height: 23,
+        height: 25,
         depth: 8,
         offsetX: -19.2,
         offsetY: 2,

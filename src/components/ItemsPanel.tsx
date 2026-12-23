@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  BookmarkPlus,
   ChevronDown,
   ChevronRight,
   Lock,
@@ -23,12 +24,15 @@ import { PhotoUploadZone } from './PhotoUploadZone';
 interface ItemsPanelProps {
   bag: BagSpec;
   items: GearItem[];
+  libraryItems: GearItem[];
   placements: PlacedItem[];
   unpackedInstanceIds: string[];
   selectedInstanceId: string | null;
   onAddItems: (newItems: GearItem[]) => void;
   onUpdateItem: (itemId: string, patch: Partial<GearItem>) => void;
   onDeleteItem: (itemId: string) => void;
+  onSaveItemToLibrary: (item: GearItem) => void;
+  onDeleteLibraryItem: (itemId: string) => void;
   onSelectInstance: (instanceId: string | null) => void;
   onToggleLock: (instanceId: string) => void;
 }
@@ -55,12 +59,15 @@ const CATEGORIES: Array<{ value: ItemCategory; label: string }> = [
 export const ItemsPanel: React.FC<ItemsPanelProps> = ({
   bag,
   items,
+  libraryItems,
   placements,
   unpackedInstanceIds,
   selectedInstanceId,
   onAddItems,
   onUpdateItem,
   onDeleteItem,
+  onSaveItemToLibrary,
+  onDeleteLibraryItem,
   onSelectInstance,
   onToggleLock,
 }) => {
@@ -70,6 +77,7 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
   const [filterPocket, setFilterPocket] = useState<string>('all');
   const [expandedItemId, setExpandedItemId] = useState<string | null>(null);
   const [showAddForm, setShowAddForm] = useState(false);
+  const [showLibrary, setShowLibrary] = useState(false);
   const [lastDetectedCount, setLastDetectedCount] = useState<number | null>(null);
 
   const [draft, setDraft] = useState({
@@ -633,21 +641,31 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
                         </div>
                       )}
 
-                      <div className="flex items-center gap-1.5 pt-1">
-                        {ITEM_COLORS.slice(0, 9).map((c) => (
-                          <button
-                            key={c}
-                            type="button"
-                            onClick={() => onUpdateItem(item.id, { color: c })}
-                            aria-label={`Set color ${c}`}
-                            className={`w-4 h-4 rounded-sm border transition-transform ${
-                              item.color === c
-                                ? 'border-slate-900 scale-125'
-                                : 'border-black/10 hover:scale-110'
-                            }`}
-                            style={{ backgroundColor: c }}
-                          />
-                        ))}
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <div className="flex items-center gap-1.5">
+                          {ITEM_COLORS.slice(0, 8).map((c) => (
+                            <button
+                              key={c}
+                              type="button"
+                              onClick={() => onUpdateItem(item.id, { color: c })}
+                              aria-label={`Set color ${c}`}
+                              className={`w-4 h-4 rounded-sm border transition-transform ${
+                                item.color === c
+                                  ? 'border-slate-900 scale-125'
+                                  : 'border-black/10 hover:scale-110'
+                              }`}
+                              style={{ backgroundColor: c }}
+                            />
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onSaveItemToLibrary(item)}
+                          title="Save item measurements to library"
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[#EA580C] hover:text-[#C2410C] whitespace-nowrap shrink-0"
+                        >
+                          <BookmarkPlus className="w-3.5 h-3.5" /> Save
+                        </button>
                       </div>
                     </div>
                   )}
@@ -657,6 +675,77 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
           )}
         </div>
       </section>
+
+      {/* Saved gear library */}
+      {libraryItems.length > 0 && (
+        <section className="pt-3 border-t border-slate-200 space-y-2">
+          <button
+            type="button"
+            onClick={() => setShowLibrary((v) => !v)}
+            className="w-full flex items-center justify-between text-left"
+          >
+            <span className="text-[13px] font-semibold text-slate-900 inline-flex items-center gap-1.5">
+              {showLibrary ? (
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+              )}
+              Gear library ({libraryItems.length})
+            </span>
+            <span className="text-[11px] text-slate-400">
+              {showLibrary ? 'Hide' : 'Quick add'}
+            </span>
+          </button>
+
+          {showLibrary && (
+            <div className="space-y-1.5">
+              {libraryItems.map((libItem) => (
+                <div
+                  key={libItem.id}
+                  className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+                >
+                  <span
+                    className="w-3 h-3 rounded-sm shrink-0 border border-black/10"
+                    style={{ backgroundColor: libItem.color }}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium text-slate-900 truncate">
+                      {libItem.name}
+                    </div>
+                    <div className="font-mono tabular-nums text-[10px] text-slate-500">
+                      {libItem.width}×{libItem.height}×{libItem.depth} cm · {libItem.weightG}g
+                      {libItem.measurementSource === 'user_confirmed' ? ' · Confirmed' : ''}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onAddItems([
+                        {
+                          ...libItem,
+                          id: `item-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                          quantity: 1,
+                        },
+                      ])
+                    }
+                    className="px-2 py-1 rounded-md border border-slate-200 text-[11px] font-medium text-slate-800 hover:bg-slate-50 shrink-0"
+                  >
+                    Add
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDeleteLibraryItem(libItem.id)}
+                    aria-label={`Delete ${libItem.name} from library`}
+                    className="p-1 text-slate-300 hover:text-red-600 shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 };

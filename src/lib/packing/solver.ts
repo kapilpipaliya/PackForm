@@ -1,16 +1,19 @@
 import type {
   BagSpec,
   GearItem,
+  ItemCategory,
+  ItemShape,
   PackingResult,
   PackingStrategy,
   PlacedItem,
   PocketSpec,
+  StrategyComparisonEntry,
   Vec3,
 } from '../../types/packing';
 import {
   EPS,
   FRAGILE_STACK_MAX_WEIGHT_G,
-  boxesOverlap,
+  boxGapDistance,
   expandItemInstances,
   fitsInBounds,
   getBagInteriorBounds,
@@ -18,6 +21,7 @@ import {
   getEffectiveSize,
   getPocketBounds,
   isRestingOn,
+  placementsActuallyOverlap,
   round2,
   type AABB,
   type ItemInstance,
@@ -27,11 +31,16 @@ import { isExternalPocket, validatePocketGeometry } from './pocketValidation';
 import { detectCollisions, validateLockedPlacements } from './collision';
 import { computeMetrics, getEmptyBagCenterOfMass } from './metrics';
 
+const LIQUID_HAZARD_DISTANCE_CM = 1.5;
+
 interface GlobalObstacle {
   box: AABB;
   pocketId: string;
   fragile: boolean;
   weightG: number;
+  shape: ItemShape;
+  category: ItemCategory;
+  rotationDeg: Vec3;
 }
 
 interface Candidate {
@@ -82,10 +91,11 @@ export function run3DBinPacking(
   const toPackBase = allInstances.filter((inst) => !lockedIds.has(inst.instanceId));
 
   // 3. Deterministic multi-start heuristic orderings
-  const orderings: Array<'strategy' | 'volume_desc' | 'heavy_flat_first'> = [
+  const orderings: Array<'strategy' | 'volume_desc' | 'heavy_flat_first' | 'base_area_desc'> = [
     'strategy',
     'volume_desc',
     'heavy_flat_first',
+    'base_area_desc',
   ];
 
   let bestRun: {
@@ -118,8 +128,13 @@ export function run3DBinPacking(
       collisions.status
     );
 
-    // Strictly prefer more packed items, then zero hard errors, then strategy metric
-    const hardPenalty = collisions.pairs.length * 10000 + collisions.boundaries.length * 5000 + collisions.fragileViolations.length * 2000;
+    // Strictly prefer more packed items, then zero hard errors, fewer warnings, then strategy metric
+    const hardPenalty =
+      collisions.pairs.length * 10000 +
+      collisions.boundaries.length * 5000 +
+      collisions.fragileViolations.length * 2000 +
+      collisions.hazardWarnings.length * 250 +
+      collisions.stabilityWarnings.length * 150;
     const objectiveBonus =
       strategy === 'weight'
         ? metrics.balanceScorePct * 2 + metrics.utilizationPct * 0.5
@@ -164,7 +179,7 @@ function runSingleHeuristicPass(
   validLocked: PlacedItem[],
   strategy: PackingStrategy,
   applyCompression: boolean,
-  ordering: 'strategy' | 'volume_desc' | 'heavy_flat_first'
+  ordering: 'strategy' | 'volume_desc' | 'heavy_flat_first' | 'base_area_desc'
 ): {
   placements: PlacedItem[];
   unpackedInstanceIds: string[];
@@ -201,6 +216,9 @@ function runSingleHeuristicPass(
       pocketId: lp.pocketId,
       fragile: Boolean(item?.fragile),
       weightG: w,
+      shape: item?.shape ?? 'box',
+      category: item?.category ?? 'gear',
+      rotationDeg: lp.rotationDeg,
     });
     globalMass += w;
     globalWX += lp.position.x * w;
@@ -232,6 +250,14 @@ function runSingleHeuristicPass(
       if (fA !== fB) return fB - fA;
       if (a.item.fragile !== b.item.fragile) return a.item.fragile ? 1 : -1;
       return b.item.weightG - a.item.weightG || vB - vA;
+    }
+
+    if (ordering === 'base_area_desc') {
+      const aDeep = a.item.preferredPocketId === 'main' ? 0 : 1;
+      const bDeep = b.item.preferredPocketId === 'main' ? 0 : 1;
+      if (aDeep !== bDeep) return aDeep - bDeep;
+      if (a.item.fragile !== b.item.fragile) return a.item.fragile ? 1 : -1;
+      return sB.x * sB.z - sA.x * sA.z || vB - vA;
     }
 
     // Strategy-primary ordering
@@ -296,13 +322,28 @@ function runSingleHeuristicPass(
           if (!fitsInBounds(box, pb, EPS)) continue;
           if (!external && !fitsInBounds(box, bagInterior, EPS + 0.15)) continue;
 
-          // GLOBAL collision check across ALL pockets + HARD fragile stacking constraint
+          // GLOBAL shape-aware collision check across ALL pockets + HARD fragile stacking + liquid separation
           let blocked = false;
           let contactArea = 0;
+          let bottomSupportArea = 0;
+          let hazardPenalty = 0;
+
+          const itemIsLiquid = item.category === 'liquids';
+          const itemIsSensitive = item.category === 'electronics' || item.category === 'camera';
 
           for (let k = 0; k < globalObstacles.length; k++) {
             const obs = globalObstacles[k];
-            if (boxesOverlap(box, obs.box, EPS)) {
+            if (
+              placementsActuallyOverlap(
+                box,
+                obs.box,
+                item.shape,
+                obs.shape,
+                orient.rotationDeg,
+                obs.rotationDeg,
+                EPS
+              )
+            ) {
               blocked = true;
               break;
             }
@@ -320,6 +361,16 @@ function runSingleHeuristicPass(
                   break;
                 }
                 contactArea += sup.contactArea;
+                bottomSupportArea += sup.contactArea;
+              }
+
+              // Soft separation preference: keep liquids away from electronics/camera
+              const obsIsLiquid = obs.category === 'liquids';
+              const obsIsSensitive = obs.category === 'electronics' || obs.category === 'camera';
+              if ((itemIsLiquid && obsIsSensitive) || (itemIsSensitive && obsIsLiquid)) {
+                if (boxGapDistance(box, obs.box) <= LIQUID_HAZARD_DISTANCE_CM) {
+                  hazardPenalty += 650;
+                }
               }
 
               // Side / back contact bonus for tight packing
@@ -358,7 +409,12 @@ function runSingleHeuristicPass(
             contactArea += s.y * s.z * 0.35;
           }
 
-          let score = pRank * 1000;
+          const isElevated = box.minY - pb.minY > 0.35;
+          const footprintArea = Math.max(0.1, s.x * s.z);
+          const supportRatio = isElevated ? Math.min(1, bottomSupportArea / footprintArea) : 1;
+          const stabilityPenalty = isElevated && supportRatio < 0.45 ? 420 : 0;
+
+          let score = pRank * 1000 + hazardPenalty + stabilityPenalty;
 
           if (strategy === 'weight') {
             // TRUE GLOBAL CoG objective including empty bag mass + placed items + candidate
@@ -383,7 +439,9 @@ function runSingleHeuristicPass(
           } else {
             // Volume heuristic: pack tightly lowest, back-to-front with maximum face contact
             score += relY * 140 + relZ * 55 + relX * 22 - contactArea * 0.14;
-            score += (s.y / Math.max(1, Math.max(s.x, s.y, s.z))) * 18;
+            if (ordering === 'strategy') {
+              score += (s.y / Math.max(1, Math.max(s.x, s.y, s.z))) * 18;
+            }
           }
 
           if (!bestHolder.value || score < bestHolder.value.score) {
@@ -415,6 +473,9 @@ function runSingleHeuristicPass(
         pocketId: best.pocket.id,
         fragile: item.fragile,
         weightG: item.weightG,
+        shape: item.shape,
+        category: item.category,
+        rotationDeg: best.rotationDeg,
       });
       globalMass += item.weightG;
       globalWX += best.position.x * item.weightG;
@@ -444,6 +505,20 @@ function runSingleHeuristicPass(
     }
   }
 
+  // Secondary local relocation pass: attempt to fit any remaining unpacked items
+  // by exhaustively scanning all pockets and orientations without early-break shortcuts
+  const finalUnpacked = refineByRelocation(
+    bag,
+    toPack,
+    unpackedInstanceIds,
+    globalObstacles,
+    pocketBoundsMap,
+    pocketExtremePoints,
+    bagInterior,
+    applyCompression,
+    placements
+  );
+
   // Assign logical deep-to-front packing step sequence
   const pocketMap = new Map(bag.pockets.map((p) => [p.id, p]));
   placements.sort((a, b) => {
@@ -460,7 +535,215 @@ function runSingleHeuristicPass(
     p.packOrder = idx + 1;
   });
 
-  return { placements, unpackedInstanceIds };
+  return { placements, unpackedInstanceIds: finalUnpacked };
+}
+
+/**
+ * Exhaustive relocation pass for remaining unpacked instances: scans every pocket
+ * and orientation against current global obstacles (with extra fallback floor anchors)
+ * to recover tight spaces missed by greedy single-pass early breaks.
+ */
+function refineByRelocation(
+  bag: BagSpec,
+  allInstances: ItemInstance[],
+  unpackedIds: string[],
+  globalObstacles: GlobalObstacle[],
+  pocketBoundsMap: Map<string, AABB>,
+  pocketExtremePoints: Map<string, Vec3[]>,
+  bagInterior: AABB,
+  applyCompression: boolean,
+  placements: PlacedItem[]
+): string[] {
+  if (unpackedIds.length === 0) return unpackedIds;
+
+  const instanceMap = new Map(allInstances.map((i) => [i.instanceId, i]));
+  const stillUnpacked: string[] = [];
+
+  for (const id of unpackedIds) {
+    const inst = instanceMap.get(id);
+    if (!inst) {
+      stillUnpacked.push(id);
+      continue;
+    }
+
+    const item = inst.item;
+    const effBaseSize = getEffectiveSize(item, applyCompression);
+    const orientations = getOrientations(effBaseSize, item.allowRotation, item.keepUpright);
+    const bestHolder: { value: Candidate | null } = { value: null };
+
+    for (const pocket of bag.pockets) {
+      const pb = pocketBoundsMap.get(pocket.id)!;
+      const baseEps = pocketExtremePoints.get(pocket.id)!;
+      const external = isExternalPocket(pocket);
+
+      // Include a couple of fallback anchor points along the pocket floor
+      const scanPoints: Vec3[] = [
+        ...baseEps,
+        { x: round2(pb.minX), y: round2(pb.minY), z: round2(pb.minZ) },
+        { x: round2(pb.minX + pocket.width * 0.25), y: round2(pb.minY), z: round2(pb.minZ) },
+        { x: round2(pb.minX + pocket.width * 0.5), y: round2(pb.minY), z: round2(pb.minZ) },
+      ];
+
+      for (const orient of orientations) {
+        const s = orient.size;
+        if (
+          s.x > pocket.width + EPS ||
+          s.y > pocket.height + EPS ||
+          s.z > pocket.depth + EPS
+        ) {
+          continue;
+        }
+
+        for (const ep of scanPoints) {
+          const box: AABB = {
+            minX: ep.x,
+            maxX: ep.x + s.x,
+            minY: ep.y,
+            maxY: ep.y + s.y,
+            minZ: ep.z,
+            maxZ: ep.z + s.z,
+          };
+
+          if (!fitsInBounds(box, pb, EPS)) continue;
+          if (!external && !fitsInBounds(box, bagInterior, EPS + 0.15)) continue;
+
+          let blocked = false;
+          let hazardPenalty = 0;
+          const itemIsLiquid = item.category === 'liquids';
+          const itemIsSensitive = item.category === 'electronics' || item.category === 'camera';
+
+          for (let k = 0; k < globalObstacles.length; k++) {
+            const obs = globalObstacles[k];
+            if (
+              placementsActuallyOverlap(
+                box,
+                obs.box,
+                item.shape,
+                obs.shape,
+                orient.rotationDeg,
+                obs.rotationDeg,
+                EPS
+              )
+            ) {
+              blocked = true;
+              break;
+            }
+            if (obs.pocketId === pocket.id) {
+              const sup = isRestingOn(box, obs.box, 0.35);
+              if (
+                sup.resting &&
+                obs.fragile &&
+                !item.fragile &&
+                item.weightG >= FRAGILE_STACK_MAX_WEIGHT_G
+              ) {
+                blocked = true;
+                break;
+              }
+              const obsIsLiquid = obs.category === 'liquids';
+              const obsIsSensitive = obs.category === 'electronics' || obs.category === 'camera';
+              if ((itemIsLiquid && obsIsSensitive) || (itemIsSensitive && obsIsLiquid)) {
+                if (boxGapDistance(box, obs.box) <= LIQUID_HAZARD_DISTANCE_CM) {
+                  hazardPenalty += 650;
+                }
+              }
+            }
+          }
+
+          if (blocked) continue;
+
+          const centerX = (box.minX + box.maxX) / 2;
+          const centerY = (box.minY + box.maxY) / 2;
+          const centerZ = (box.minZ + box.maxZ) / 2;
+          const relY = (box.minY - pb.minY) / Math.max(1, pocket.height);
+          const preferredPenalty =
+            item.preferredPocketId !== 'auto' && item.preferredPocketId !== pocket.id ? 200 : 0;
+          const score = relY * 100 + preferredPenalty + hazardPenalty;
+
+          if (!bestHolder.value || score < bestHolder.value.score) {
+            bestHolder.value = {
+              pocket,
+              box,
+              position: { x: round2(centerX), y: round2(centerY), z: round2(centerZ) },
+              baseSize: { ...effBaseSize },
+              size: { x: round2(s.x), y: round2(s.y), z: round2(s.z) },
+              rotationDeg: orient.rotationDeg,
+              score,
+            };
+          }
+        }
+      }
+    }
+
+    const found = bestHolder.value;
+    if (found) {
+      globalObstacles.push({
+        box: found.box,
+        pocketId: found.pocket.id,
+        fragile: item.fragile,
+        weightG: item.weightG,
+        shape: item.shape,
+        category: item.category,
+        rotationDeg: found.rotationDeg,
+      });
+      const pb = pocketBoundsMap.get(found.pocket.id)!;
+      const epsList = pocketExtremePoints.get(found.pocket.id)!;
+      addExtremePoints(epsList, found.box, pb);
+      placements.push({
+        instanceId: inst.instanceId,
+        itemId: item.id,
+        copyIndex: inst.copyIndex,
+        pocketId: found.pocket.id,
+        position: found.position,
+        baseSize: found.baseSize,
+        size: found.size,
+        rotationDeg: found.rotationDeg,
+        packOrder: 0,
+        locked: false,
+        compressed:
+          applyCompression && !item.fragile && item.compressible && item.compressionRatio > 0,
+      });
+    } else {
+      stillUnpacked.push(id);
+    }
+  }
+
+  return stillUnpacked;
+}
+
+const STRATEGY_LABELS: Record<PackingStrategy, string> = {
+  volume: 'Volume Heuristic',
+  weight: 'Weight Balanced',
+  access: 'Quick Access',
+};
+
+/**
+ * Runs all three packing strategies deterministically so users can compare
+ * packed count, volume utilization, balance score, runtime, and validation status side-by-side.
+ */
+export function compareStrategies(
+  bag: BagSpec,
+  items: GearItem[],
+  options: { applyCompression: boolean; existingPlacements?: PlacedItem[] }
+): StrategyComparisonEntry[] {
+  const strategies: PackingStrategy[] = ['volume', 'weight', 'access'];
+  return strategies.map((strategy) => {
+    const res = run3DBinPacking(bag, items, {
+      strategy,
+      applyCompression: options.applyCompression,
+      existingPlacements: options.existingPlacements,
+    });
+    return {
+      strategy,
+      label: STRATEGY_LABELS[strategy],
+      packedCount: res.metrics.packedItemsCount,
+      totalCount: res.metrics.totalItemsCount,
+      utilizationPct: res.metrics.utilizationPct,
+      balanceScorePct: res.metrics.balanceScorePct,
+      runtimeMs: res.metrics.runtimeMs,
+      validationStatus: res.validationStatus,
+      issueCount: res.collisions.totalIssues,
+    };
+  });
 }
 
 function getCandidatePockets(
@@ -497,6 +780,9 @@ function pocketAffinity(pocket: PocketSpec, item: GearItem, strategy: PackingStr
     (pocket.type === 'top' || pocket.type === 'front')
   ) {
     score += strategy === 'access' ? 55 : 28;
+  }
+  if (item.category === 'liquids' && pocket.type === 'laptop') {
+    score -= 35;
   }
   if (item.fragile && pocket.type === 'top') {
     score += 18;

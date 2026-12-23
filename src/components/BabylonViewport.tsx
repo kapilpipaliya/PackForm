@@ -932,8 +932,11 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
       const isColliding = collisions.collidingIds.has(pl.instanceId);
       const isOutOfBounds = collisions.boundaryIds.has(pl.instanceId);
       const isFragileWarn = collisions.fragileViolationIds.has(pl.instanceId);
+      const isUnstable = collisions.unstableIds.has(pl.instanceId);
       const isSelected = selectedInstanceId === pl.instanceId;
-      if (!isColliding && !isOutOfBounds && !isFragileWarn && !isSelected && !pl.locked) continue;
+      if (!isColliding && !isOutOfBounds && !isFragileWarn && !isUnstable && !isSelected && !pl.locked) {
+        continue;
+      }
 
       const pocket = pocketMap.get(pl.pocketId);
       const exp = pocket ? getPocketExplodeOffset(pocket, bag, explodeAmount) : Vector3.Zero();
@@ -941,6 +944,8 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
         ? new Color3(0.92, 0.12, 0.12)
         : isOutOfBounds || isFragileWarn
         ? new Color3(0.95, 0.38, 0.05)
+        : isUnstable
+        ? new Color3(0.95, 0.58, 0.05)
         : isSelected
         ? new Color3(0.92, 0.35, 0.05)
         : new Color3(0.2, 0.25, 0.33);

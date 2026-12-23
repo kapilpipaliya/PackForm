@@ -2,6 +2,7 @@
 export {
   EPS,
   FRAGILE_STACK_MAX_WEIGHT_G,
+  boxGapDistance,
   boxesOverlap,
   expandItemInstances,
   fitsInBounds,
@@ -12,6 +13,7 @@ export {
   getOverlapExtents,
   getPocketBounds,
   isRestingOn,
+  placementsActuallyOverlap,
   round2,
   sizesMatch,
   type AABB,
@@ -23,4 +25,5 @@ export { isExternalPocket, validatePocketGeometry } from './packing/pocketValida
 export { detectCollisions, validateLockedPlacements } from './packing/collision';
 export { dropItemToSurface, dropItemToSurfaceDetailed, type GravityDropResult } from './packing/gravity';
 export { computeMetrics, getEmptyBagCenterOfMass } from './packing/metrics';
-export { findNearestPocketId, run3DBinPacking } from './packing/solver';
+export { compareStrategies, findNearestPocketId, run3DBinPacking } from './packing/solver';
+export { buildPackingCsv, buildPackingMarkdown } from './packing/export';

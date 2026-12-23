@@ -180,14 +180,35 @@ export interface LockedConflict {
   message: string;
 }
 
+export interface StabilityWarning {
+  id: string;
+  instanceId: string;
+  itemName: string;
+  pocketName: string;
+  supportRatioPct: number;
+}
+
+export interface HazardWarning {
+  id: string;
+  liquidInstanceId: string;
+  liquidItemName: string;
+  sensitiveInstanceId: string;
+  sensitiveItemName: string;
+  pocketName: string;
+  distanceCm: number;
+}
+
 export interface CollisionReport {
   pairs: CollisionPair[];
   boundaries: BoundaryViolation[];
   pocketIssues: PocketIssue[];
   fragileViolations: FragileViolation[];
+  stabilityWarnings: StabilityWarning[];
+  hazardWarnings: HazardWarning[];
   collidingIds: Set<string>;
   boundaryIds: Set<string>;
   fragileViolationIds: Set<string>;
+  unstableIds: Set<string>;
   invalidPocketIds: Set<string>;
   status: ValidationStatus;
   totalIssues: number;
@@ -233,16 +254,36 @@ export interface PackingResult {
   validationStatus: ValidationStatus;
 }
 
+export interface StrategyComparisonEntry {
+  strategy: PackingStrategy;
+  label: string;
+  packedCount: number;
+  totalCount: number;
+  utilizationPct: number;
+  balanceScorePct: number;
+  runtimeMs: number;
+  validationStatus: ValidationStatus;
+  issueCount: number;
+}
+
 export interface PackingSnapshot {
   id: string;
   label: string;
   savedAt: string;
   bagId: string;
+  bagName?: string;
   strategy: PackingStrategy;
   placements: PlacedItem[];
   utilizationPct: number;
+  balanceScorePct?: number;
+  packedCount?: number;
   weightG: number;
   validationStatus?: ValidationStatus;
+}
+
+export interface MeasurementLibrary {
+  bags: BagSpec[];
+  items: GearItem[];
 }
 
 export interface AnalyzedBagResponse {

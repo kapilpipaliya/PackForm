@@ -182,3 +182,58 @@ export function sizesMatch(a: Vec3, b: Vec3, tol = 0.25): boolean {
     Math.abs(a.z - b.z) <= tol
   );
 }
+
+/**
+ * Shortest Euclidean surface-to-surface gap distance between two AABBs (0 if touching/overlapping).
+ */
+export function boxGapDistance(a: AABB, b: AABB): number {
+  const dx = Math.max(0, a.minX - b.maxX, b.minX - a.maxX);
+  const dy = Math.max(0, a.minY - b.maxY, b.minY - a.maxY);
+  const dz = Math.max(0, a.minZ - b.maxZ, b.minZ - a.maxZ);
+  return round2(Math.hypot(dx, dy, dz));
+}
+
+/**
+ * Refined shape-aware overlap check. First runs exact AABB overlap; for two upright
+ * cylinders sharing the vertical axis, checks true elliptical radial separation so
+ * diagonal bottle corner clearance does not trigger false-positive collisions.
+ */
+export function placementsActuallyOverlap(
+  boxA: AABB,
+  boxB: AABB,
+  shapeA?: string,
+  shapeB?: string,
+  rotA?: Vec3,
+  rotB?: Vec3,
+  tol = EPS
+): boolean {
+  if (!boxesOverlap(boxA, boxB, tol)) return false;
+
+  const isUpright = (r?: Vec3) =>
+    !r || (Math.abs(r.x % 180) < 1 && Math.abs(r.z % 180) < 1);
+
+  if (
+    shapeA === 'cylinder' &&
+    shapeB === 'cylinder' &&
+    isUpright(rotA) &&
+    isUpright(rotB)
+  ) {
+    const cAx = (boxA.minX + boxA.maxX) / 2;
+    const cAz = (boxA.minZ + boxA.maxZ) / 2;
+    const cBx = (boxB.minX + boxB.maxX) / 2;
+    const cBz = (boxB.minZ + boxB.maxZ) / 2;
+    const rAx = (boxA.maxX - boxA.minX) / 2;
+    const rAz = (boxA.maxZ - boxA.minZ) / 2;
+    const rBx = (boxB.maxX - boxB.minX) / 2;
+    const rBz = (boxB.maxZ - boxB.minZ) / 2;
+    const dx = cAx - cBx;
+    const dz = cAz - cBz;
+    // Normalized Minkowski ellipse distance
+    const sumRx = Math.max(0.01, rAx + rBx - tol);
+    const sumRz = Math.max(0.01, rAz + rBz - tol);
+    return (dx * dx) / (sumRx * sumRx) + (dz * dz) / (sumRz * sumRz) < 1;
+  }
+
+  return true;
+}
+

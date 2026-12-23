@@ -3,11 +3,15 @@ import assert from 'node:assert/strict';
 import { BAG_PRESETS, DEFAULT_GEAR_ITEMS } from '../../../data/presets.ts';
 import type { BagSpec, GearItem, PlacedItem } from '../../../types/packing.ts';
 import {
+  buildPackingCsv,
+  buildPackingMarkdown,
+  compareStrategies,
   computeMetrics,
   computeRotatedExtents,
   detectCollisions,
   dropItemToSurfaceDetailed,
   getEffectiveSize,
+  placementsActuallyOverlap,
   rotatePlacement90,
   run3DBinPacking,
   validateLockedPlacements,
@@ -466,3 +470,179 @@ test('randomized property test: solver never emits overlapping or out-of-bounds 
     assert.equal(res.collisions.fragileViolations.length, 0);
   }
 });
+
+test('overhanging stacked item below 45% support triggers a stability warning', () => {
+  const bag = makeBag();
+  const base = makeItem({ id: 'base', name: 'Base', width: 10, height: 10, depth: 10 });
+  const top = makeItem({ id: 'top', name: 'Overhang', width: 16, height: 6, depth: 10 });
+  const pBase: PlacedItem = {
+    instanceId: 'base',
+    itemId: 'base',
+    copyIndex: 1,
+    pocketId: 'main',
+    position: { x: -5, y: 6, z: 0 },
+    size: { x: 10, y: 10, z: 10 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 1,
+    locked: false,
+    compressed: false,
+  };
+  const pTop: PlacedItem = {
+    instanceId: 'top',
+    itemId: 'top',
+    copyIndex: 1,
+    pocketId: 'main',
+    position: { x: 3, y: 14, z: 0 }, // overlaps base x=[-5..0] -> 5 cm out of 16 cm width (~31%)
+    size: { x: 16, y: 6, z: 10 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 2,
+    locked: false,
+    compressed: false,
+  };
+  const report = detectCollisions([pBase, pTop], bag, new Map([[base.id, base], [top.id, top]]));
+  assert.equal(report.status, 'warning');
+  assert.equal(report.stabilityWarnings.length, 1);
+  assert.ok(report.unstableIds.has('top'));
+  assert.ok(report.stabilityWarnings[0].supportRatioPct < 45);
+});
+
+test('liquid within 1.5 cm of electronics in same pocket warns, separate pocket does not', () => {
+  const bag = makeBag({
+    pockets: [
+      {
+        id: 'main',
+        name: 'Main',
+        type: 'main',
+        width: 28,
+        height: 36,
+        depth: 16,
+        offsetX: 0,
+        offsetY: 1,
+        offsetZ: 0,
+        color: '#3B82F6',
+        accessPriority: 4,
+      },
+      {
+        id: 'side',
+        name: 'Side',
+        type: 'side',
+        external: true,
+        width: 9,
+        height: 22,
+        depth: 9,
+        offsetX: 20,
+        offsetY: 1,
+        offsetZ: 0,
+        color: '#10B981',
+        accessPriority: 1,
+      },
+    ],
+  });
+  const bottle = makeItem({
+    id: 'liq',
+    name: 'Bottle',
+    category: 'liquids',
+    shape: 'cylinder',
+    width: 8,
+    height: 20,
+    depth: 8,
+  });
+  const camera = makeItem({
+    id: 'cam',
+    name: 'Camera',
+    category: 'camera',
+    width: 10,
+    height: 10,
+    depth: 10,
+  });
+  const map = new Map([[bottle.id, bottle], [camera.id, camera]]);
+
+  const pLiqSame: PlacedItem = {
+    instanceId: 'liq',
+    itemId: 'liq',
+    copyIndex: 1,
+    pocketId: 'main',
+    position: { x: -5, y: 11, z: 0 },
+    size: { x: 8, y: 20, z: 8 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 1,
+    locked: false,
+    compressed: false,
+  };
+  const pCamSame: PlacedItem = {
+    instanceId: 'cam',
+    itemId: 'cam',
+    copyIndex: 1,
+    pocketId: 'main',
+    position: { x: 5, y: 6, z: 0 }, // gap = 1.0 cm <= 1.5 cm
+    size: { x: 10, y: 10, z: 10 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 2,
+    locked: false,
+    compressed: false,
+  };
+  const warnReport = detectCollisions([pLiqSame, pCamSame], bag, map);
+  assert.equal(warnReport.hazardWarnings.length, 1);
+  assert.equal(warnReport.status, 'warning');
+
+  const pLiqSide: PlacedItem = {
+    ...pLiqSame,
+    pocketId: 'side',
+    position: { x: 20, y: 11, z: 0 },
+  };
+  const cleanReport = detectCollisions([pLiqSide, pCamSame], bag, map);
+  assert.equal(cleanReport.hazardWarnings.length, 0);
+  assert.equal(cleanReport.status, 'valid');
+});
+
+test('upright cylinder diagonal corner overlap is refined accurately', () => {
+  // Two r=5 cylinders placed diagonally with center distance = sqrt(8^2 + 8^2) = 11.31 > 10
+  // Their AABBs overlap by 2x2 cm in the corner, yet physically they clear by 1.31 cm.
+  const boxA = { minX: -5, maxX: 5, minY: 0, maxY: 20, minZ: -5, maxZ: 5 };
+  const boxB = { minX: 3, maxX: 13, minY: 0, maxY: 20, minZ: 3, maxZ: 13 };
+  assert.equal(
+    placementsActuallyOverlap(boxA, boxB, 'cylinder', 'cylinder', { x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 0 }),
+    false
+  );
+  // Placed with center distance = 8 < 10 -> true overlap
+  const boxC = { minX: 3, maxX: 13, minY: 0, maxY: 20, minZ: -5, maxZ: 5 };
+  assert.equal(
+    placementsActuallyOverlap(boxA, boxC, 'cylinder', 'cylinder', { x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 0 }),
+    true
+  );
+});
+
+test('compareStrategies returns all three modes with valid results on preset bag', () => {
+  const entries = compareStrategies(BAG_PRESETS[0], DEFAULT_GEAR_ITEMS, {
+    applyCompression: true,
+    existingPlacements: [],
+  });
+  assert.equal(entries.length, 3);
+  assert.deepEqual(
+    entries.map((e) => e.strategy),
+    ['volume', 'weight', 'access']
+  );
+  for (const e of entries) {
+    assert.equal(e.validationStatus, 'valid');
+    assert.equal(e.packedCount, e.totalCount);
+  }
+});
+
+test('buildPackingMarkdown and buildPackingCsv export complete packing instructions', () => {
+  const bag = BAG_PRESETS[0];
+  const items = [
+    makeItem({ id: 'doc', name: 'Passport, ID', fragile: true, width: 10, height: 14, depth: 1 }),
+    makeItem({ id: 'huge', name: 'Unpackable Tent', width: 80, height: 40, depth: 40 }),
+  ];
+  const res = run3DBinPacking(bag, items, { strategy: 'volume', applyCompression: false });
+  const md = buildPackingMarkdown(bag, items, res.placements, res.metrics, res.unpackedInstanceIds);
+  assert.ok(md.includes(`# Packing Plan — ${bag.name}`));
+  assert.ok(md.includes('Passport, ID'));
+  assert.ok(md.includes('Fragile'));
+  assert.ok(md.includes('Unpackable Tent'));
+
+  const csv = buildPackingCsv(bag, items, res.placements);
+  assert.ok(csv.startsWith('Step,Item,Category,Pocket,'));
+  assert.ok(csv.includes('"Passport, ID"'));
+});
+

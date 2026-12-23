@@ -12,11 +12,13 @@ import type {
   CollisionReport,
   PackingMetrics,
   PackingStrategy,
+  StrategyComparisonEntry,
 } from '../types/packing';
 
 interface PackerPanelProps {
   bag: BagSpec;
   strategy: PackingStrategy;
+  strategyComparison: StrategyComparisonEntry[];
   applyCompression: boolean;
   snapToGrid: boolean;
   metrics: PackingMetrics;
@@ -55,6 +57,7 @@ const STRATEGIES: Array<{ id: PackingStrategy; label: string; desc: string }> = 
 export const PackerPanel: React.FC<PackerPanelProps> = ({
   bag,
   strategy,
+  strategyComparison,
   applyCompression,
   snapToGrid,
   metrics,
@@ -148,6 +151,72 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
             <ArrowDownToLine className="w-3.5 h-3.5" /> Settle gravity
           </button>
         </div>
+
+        {/* Strategy comparison matrix */}
+        {strategyComparison.length > 0 && (
+          <div className="pt-2">
+            <div className="text-[11px] font-medium text-slate-500 mb-1.5">
+              Strategy comparison
+            </div>
+            <div className="rounded-lg border border-slate-200 overflow-hidden bg-white">
+              <table className="w-full text-[11px]">
+                <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                  <tr>
+                    <th className="text-left font-medium px-2 py-1.5">Mode</th>
+                    <th className="text-right font-medium px-1.5 py-1.5">Fit</th>
+                    <th className="text-right font-medium px-1.5 py-1.5">Vol</th>
+                    <th className="text-right font-medium px-1.5 py-1.5">Bal</th>
+                    <th className="text-right font-medium px-2 py-1.5">Check</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {strategyComparison.map((row) => {
+                    const active = row.strategy === strategy;
+                    const shortLabel =
+                      row.strategy === 'volume'
+                        ? 'Volume'
+                        : row.strategy === 'weight'
+                        ? 'Weight'
+                        : 'Access';
+                    return (
+                      <tr
+                        key={row.strategy}
+                        onClick={() => onChangeStrategy(row.strategy)}
+                        className={`cursor-pointer transition-colors ${
+                          active ? 'bg-[#EA580C]/6 text-slate-900' : 'hover:bg-slate-50 text-slate-700'
+                        }`}
+                      >
+                        <td className="px-2 py-1.5 font-medium whitespace-nowrap">
+                          {shortLabel}
+                        </td>
+                        <td className="px-1.5 py-1.5 text-right font-mono tabular-nums">
+                          {row.packedCount}/{row.totalCount}
+                        </td>
+                        <td className="px-1.5 py-1.5 text-right font-mono tabular-nums">
+                          {row.utilizationPct}%
+                        </td>
+                        <td className="px-1.5 py-1.5 text-right font-mono tabular-nums">
+                          {row.balanceScorePct}%
+                        </td>
+                        <td
+                          className={`px-2 py-1.5 text-right font-medium capitalize ${
+                            row.validationStatus === 'valid'
+                              ? 'text-emerald-700'
+                              : row.validationStatus === 'warning'
+                              ? 'text-amber-700'
+                              : 'text-red-600'
+                          }`}
+                        >
+                          {row.validationStatus === 'valid' ? 'OK' : row.issueCount}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Packing sequence playback */}
@@ -373,6 +442,32 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
               >
                 <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
                 <div className="min-w-0 leading-snug">{pi.message}</div>
+              </div>
+            ))}
+            {collisions.stabilityWarnings.map((sw) => (
+              <div
+                key={sw.id}
+                className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-xs text-amber-900"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                <div className="min-w-0 leading-snug">
+                  <span className="font-medium">{sw.itemName}</span> has only{' '}
+                  <span className="font-mono tabular-nums">{sw.supportRatioPct}%</span> bottom
+                  support in {sw.pocketName}
+                </div>
+              </div>
+            ))}
+            {collisions.hazardWarnings.map((hw) => (
+              <div
+                key={hw.id}
+                className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-xs text-amber-900"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                <div className="min-w-0 leading-snug">
+                  Liquid <span className="font-medium">{hw.liquidItemName}</span> is{' '}
+                  <span className="font-mono tabular-nums">{hw.distanceCm} cm</span> from{' '}
+                  <span className="font-medium">{hw.sensitiveItemName}</span> in {hw.pocketName}
+                </div>
               </div>
             ))}
           </div>

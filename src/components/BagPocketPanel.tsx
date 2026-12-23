@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ChevronDown, ChevronRight, Eye, EyeOff, Plus, Trash2 } from 'lucide-react';
+import { BookmarkPlus, ChevronDown, ChevronRight, Eye, EyeOff, Plus, Trash2 } from 'lucide-react';
 import type { BagSpec, PocketSpec, PocketType } from '../types/packing';
 import { POCKET_COLORS } from '../data/presets';
 import { analyzePhotoWithAI } from '../lib/imageUtils';
@@ -8,11 +8,14 @@ import { PhotoUploadZone } from './PhotoUploadZone';
 interface BagPocketPanelProps {
   bag: BagSpec;
   presets: BagSpec[];
+  savedBags: BagSpec[];
   activePocketId: string | null;
   showBagPhoto: boolean;
   onToggleShowBagPhoto: () => void;
   onSelectPreset: (preset: BagSpec) => void;
   onUpdateBag: (nextBag: BagSpec, repack?: boolean) => void;
+  onSaveBagToLibrary: (bag: BagSpec) => void;
+  onDeleteSavedBag: (bagId: string) => void;
   onFocusPocket: (pocketId: string | null) => void;
 }
 
@@ -29,11 +32,14 @@ const POCKET_TYPES: Array<{ value: PocketType; label: string }> = [
 export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
   bag,
   presets,
+  savedBags,
   activePocketId,
   showBagPhoto,
   onToggleShowBagPhoto,
   onSelectPreset,
   onUpdateBag,
+  onSaveBagToLibrary,
+  onDeleteSavedBag,
   onFocusPocket,
 }) => {
   const [bagBusy, setBagBusy] = useState(false);
@@ -164,8 +170,32 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
   };
 
   const updatePocketField = (pocketId: string, patch: Partial<PocketSpec>) => {
-    const pockets = bag.pockets.map((p) => (p.id === pocketId ? { ...p, ...patch } : p));
+    const dimKeys: Array<keyof PocketSpec> = [
+      'width',
+      'height',
+      'depth',
+      'offsetX',
+      'offsetY',
+      'offsetZ',
+    ];
+    const touchedDims = dimKeys.some((k) => k in patch);
+    const pockets = bag.pockets.map((p) => {
+      if (p.id !== pocketId) return p;
+      const upgraded =
+        touchedDims && p.measurementSource === 'ai_estimate' && !('measurementSource' in patch)
+          ? { measurementSource: 'user_confirmed' as const }
+          : {};
+      return { ...p, ...patch, ...upgraded };
+    });
     onUpdateBag({ ...bag, pockets }, false);
+  };
+
+  const updateBagDimensions = (patch: Partial<BagSpec>) => {
+    const upgraded =
+      bag.measurementSource === 'ai_estimate'
+        ? { measurementSource: 'user_confirmed' as const }
+        : {};
+    onUpdateBag({ ...bag, ...patch, ...upgraded });
   };
 
   const removePocket = (pocketId: string) => {
@@ -259,14 +289,84 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
         </div>
       </section>
 
+      {/* Saved bag library */}
+      {savedBags.length > 0 && (
+        <section className="space-y-2 pt-4 border-t border-slate-200">
+          <div className="flex items-baseline justify-between">
+            <h3 className="text-[13px] font-semibold text-slate-900">Saved bags</h3>
+            <span className="font-mono tabular-nums text-[11px] text-slate-400">
+              {savedBags.length}
+            </span>
+          </div>
+          <div className="space-y-1.5">
+            {savedBags.map((sb) => {
+              const active = bag.id === sb.id;
+              const cap = sb.pockets.reduce((s, p) => s + (p.width * p.height * p.depth) / 1000, 0);
+              return (
+                <div
+                  key={sb.id}
+                  className={`flex items-center gap-1.5 px-2.5 py-2 rounded-lg border transition-colors ${
+                    active ? 'border-[#EA580C] bg-[#EA580C]/5' : 'border-slate-200 bg-white'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onSelectPreset(sb)}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <div className="text-xs font-medium text-slate-900 truncate">{sb.name}</div>
+                    <div className="font-mono tabular-nums text-[10px] text-slate-500 mt-0.5">
+                      {sb.width}×{sb.height}×{sb.depth} cm · {cap.toFixed(1)} L
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDeleteSavedBag(sb.id)}
+                    aria-label={`Delete saved bag ${sb.name}`}
+                    className="p-1 text-slate-300 hover:text-red-600 shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Outer dimensions */}
       <section className="space-y-2.5 pt-4 border-t border-slate-200">
-        <div className="flex items-baseline justify-between">
+        <div className="flex items-center justify-between gap-2">
           <h3 className="text-[13px] font-semibold text-slate-900">Outer shell dimensions</h3>
-          <span className="font-mono tabular-nums text-[11px] text-slate-500">
-            {totalPocketLiters.toFixed(1)} L net
-          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="font-mono tabular-nums text-[11px] text-slate-500">
+              {totalPocketLiters.toFixed(1)} L
+            </span>
+            <button
+              type="button"
+              onClick={() => onSaveBagToLibrary(bag)}
+              title="Save bag to local library"
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-[#EA580C] hover:text-[#C2410C] whitespace-nowrap"
+            >
+              <BookmarkPlus className="w-3.5 h-3.5" /> Save
+            </button>
+          </div>
         </div>
+
+        {bag.measurementSource === 'ai_estimate' && (
+          <div className="flex items-center justify-between gap-2 rounded-md bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[11px] text-amber-900">
+            <span>
+              Estimated from photo ({Math.round((bag.measurementConfidence ?? 0.65) * 100)}% conf.)
+            </span>
+            <button
+              type="button"
+              onClick={() => onUpdateBag({ ...bag, measurementSource: 'user_confirmed' })}
+              className="font-semibold text-[#C2410C] hover:underline whitespace-nowrap"
+            >
+              Confirm
+            </button>
+          </div>
+        )}
 
         <input
           type="text"
@@ -282,21 +382,21 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
             value={bag.width}
             min={12}
             max={90}
-            onChange={(v) => onUpdateBag({ ...bag, width: v })}
+            onChange={(v) => updateBagDimensions({ width: v })}
           />
           <DimensionField
             label="Height (cm)"
             value={bag.height}
             min={12}
             max={95}
-            onChange={(v) => onUpdateBag({ ...bag, height: v })}
+            onChange={(v) => updateBagDimensions({ height: v })}
           />
           <DimensionField
             label="Depth (cm)"
             value={bag.depth}
             min={8}
             max={45}
-            onChange={(v) => onUpdateBag({ ...bag, depth: v })}
+            onChange={(v) => updateBagDimensions({ depth: v })}
           />
         </div>
 
@@ -307,7 +407,7 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
             min={100}
             max={8000}
             step={50}
-            onChange={(v) => onUpdateBag({ ...bag, emptyWeightG: Math.round(v) })}
+            onChange={(v) => updateBagDimensions({ emptyWeightG: Math.round(v) })}
           />
           <DimensionField
             label="Max load (g)"
@@ -315,7 +415,7 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
             min={1000}
             max={35000}
             step={250}
-            onChange={(v) => onUpdateBag({ ...bag, maxWeightG: Math.round(v) })}
+            onChange={(v) => updateBagDimensions({ maxWeightG: Math.round(v) })}
           />
         </div>
       </section>
@@ -489,6 +589,23 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
                         onChange={(v) => updatePocketField(pocket.id, { offsetZ: v })}
                       />
                     </div>
+
+                    {pocket.measurementSource === 'ai_estimate' && (
+                      <div className="flex items-center justify-between gap-2 rounded-md bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[11px] text-amber-900">
+                        <span>
+                          Estimated ({Math.round((pocket.measurementConfidence ?? 0.65) * 100)}% conf.)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updatePocketField(pocket.id, { measurementSource: 'user_confirmed' })
+                          }
+                          className="font-semibold text-[#C2410C] hover:underline whitespace-nowrap"
+                        >
+                          Confirm
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { BAG_PRESETS, DEFAULT_GEAR_ITEMS } from './data/presets';
 import {
+  compareStrategies,
   computeMetrics,
   detectCollisions,
   dropItemToSurfaceDetailed,
@@ -24,10 +25,17 @@ import {
   rotatePlacement90,
   run3DBinPacking,
 } from './lib/binPacking';
+import {
+  loadLibrary,
+  saveLibrary,
+  upsertLibraryBag,
+  upsertLibraryItem,
+} from './lib/library';
 import type {
   BagSpec,
   GearItem,
   LockedConflict,
+  MeasurementLibrary,
   PackingSnapshot,
   PackingStrategy,
   PlacedItem,
@@ -125,6 +133,8 @@ export default function App() {
   const [applyCompression, setApplyCompression] = useState<boolean>(initial.applyCompression);
   const [snapToGrid, setSnapToGrid] = useState<boolean>(true);
   const [snapshots, setSnapshots] = useState<PackingSnapshot[]>(initial.snapshots);
+  const [library, setLibrary] = useState<MeasurementLibrary>(() => loadLibrary());
+  const [isDragging, setIsDragging] = useState(false);
 
   // Undo / Redo history kept strictly outside React state updaters
   const [history, setHistory] = useState<PlacedItem[][]>([initial.placements]);
@@ -169,6 +179,17 @@ export default function App() {
       ),
     [bag, items, placements, unpackedInstanceIds, lastRuntimeMs, collisions.status]
   );
+
+  // Memoized apples-to-apples strategy comparison (independent of drag positions)
+  const strategyComparison = useMemo(
+    () => compareStrategies(bag, items, { applyCompression, existingPlacements: [] }),
+    [bag, items, applyCompression]
+  );
+
+  // Persist local measurement library
+  useEffect(() => {
+    saveLibrary(library);
+  }, [library]);
 
   // Persist workspace locally (debounced)
   useEffect(() => {
@@ -284,6 +305,7 @@ export default function App() {
   const handleMovePlacement = useCallback((instanceId: string, newPos: Vec3, newPocketId: string) => {
     if (!dragStartSnapshotRef.current) {
       dragStartSnapshotRef.current = placementsRef.current;
+      setIsDragging(true);
     }
     setPlacements((prev) =>
       prev.map((p) =>
@@ -295,6 +317,7 @@ export default function App() {
   const handleDragEnd = useCallback(() => {
     const startSnap = dragStartSnapshotRef.current;
     dragStartSnapshotRef.current = null;
+    setIsDragging(false);
     if (!startSnap) return;
     const finalPlacements = placementsRef.current;
     if (finalPlacements !== startSnap) {
@@ -497,6 +520,7 @@ export default function App() {
                 <BagPocketPanel
                   bag={bag}
                   presets={BAG_PRESETS}
+                  savedBags={library.bags}
                   activePocketId={activePocketId}
                   showBagPhoto={showBagPhoto}
                   onToggleShowBagPhoto={() => setShowBagPhoto((v) => !v)}
@@ -514,6 +538,16 @@ export default function App() {
                       requestCamera('iso');
                     }
                   }}
+                  onSaveBagToLibrary={(toSave) => {
+                    setLibrary((prev) => upsertLibraryBag(prev, toSave));
+                    setStatusNotice(`Saved "${toSave.name}" to your bag library.`);
+                  }}
+                  onDeleteSavedBag={(bagId) => {
+                    setLibrary((prev) => ({
+                      ...prev,
+                      bags: prev.bags.filter((b) => b.id !== bagId),
+                    }));
+                  }}
                   onFocusPocket={setActivePocketId}
                 />
               )}
@@ -522,6 +556,7 @@ export default function App() {
                 <ItemsPanel
                   bag={bag}
                   items={items}
+                  libraryItems={library.items}
                   placements={placements}
                   unpackedInstanceIds={unpackedInstanceIds}
                   selectedInstanceId={selectedInstanceId}
@@ -531,7 +566,21 @@ export default function App() {
                     runPack(bag, next, strategy, applyCompression, true);
                   }}
                   onUpdateItem={(itemId, patch) => {
-                    const next = items.map((it) => (it.id === itemId ? { ...it, ...patch } : it));
+                    const dimEdited =
+                      'width' in patch ||
+                      'height' in patch ||
+                      'depth' in patch ||
+                      'weightG' in patch;
+                    const next = items.map((it) => {
+                      if (it.id !== itemId) return it;
+                      const upgraded =
+                        dimEdited &&
+                        it.measurementSource === 'ai_estimate' &&
+                        !('measurementSource' in patch)
+                          ? { measurementSource: 'user_confirmed' as const }
+                          : {};
+                      return { ...it, ...patch, ...upgraded };
+                    });
                     setItems(next);
                     runPack(bag, next, strategy, applyCompression, true);
                   }}
@@ -540,6 +589,16 @@ export default function App() {
                     setItems(next);
                     if (selectedItem?.id === itemId) setSelectedInstanceId(null);
                     runPack(bag, next, strategy, applyCompression, true);
+                  }}
+                  onSaveItemToLibrary={(toSave) => {
+                    setLibrary((prev) => upsertLibraryItem(prev, toSave));
+                    setStatusNotice(`Saved "${toSave.name}" to your gear library.`);
+                  }}
+                  onDeleteLibraryItem={(libItemId) => {
+                    setLibrary((prev) => ({
+                      ...prev,
+                      items: prev.items.filter((it) => it.id !== libItemId),
+                    }));
                   }}
                   onSelectInstance={(id) => {
                     setSelectedInstanceId(id);
@@ -552,6 +611,7 @@ export default function App() {
                 <PackerPanel
                   bag={bag}
                   strategy={strategy}
+                  strategyComparison={strategyComparison}
                   applyCompression={applyCompression}
                   snapToGrid={snapToGrid}
                   metrics={metrics}
@@ -593,9 +653,12 @@ export default function App() {
                       label,
                       savedAt: new Date().toISOString(),
                       bagId: bag.id,
+                      bagName: bag.name,
                       strategy,
                       placements: placements.map((p) => ({ ...p })),
                       utilizationPct: metrics.utilizationPct,
+                      balanceScorePct: metrics.balanceScorePct,
+                      packedCount: metrics.packedItemsCount,
                       weightG: metrics.totalWeightG,
                       validationStatus: collisions.status,
                     };
@@ -743,15 +806,21 @@ export default function App() {
             <span aria-hidden="true" className="text-slate-300">|</span>
             <span
               className={
-                collisions.status === 'invalid'
+                isDragging
+                  ? 'text-slate-600 font-medium'
+                  : collisions.status === 'invalid'
                   ? 'text-red-600 font-semibold inline-flex items-center gap-1'
                   : collisions.status === 'warning'
                   ? 'text-amber-700 font-semibold inline-flex items-center gap-1'
                   : 'text-emerald-700 font-medium'
               }
             >
-              {collisions.status !== 'valid' && <AlertTriangle className="w-3.5 h-3.5" />}
-              {collisions.status === 'valid'
+              {!isDragging && collisions.status !== 'valid' && (
+                <AlertTriangle className="w-3.5 h-3.5" />
+              )}
+              {isDragging
+                ? 'Dragging…'
+                : collisions.status === 'valid'
                 ? 'Valid'
                 : `${collisions.totalIssues} ${collisions.totalIssues === 1 ? 'issue' : 'issues'}`}
             </span>
@@ -899,6 +968,16 @@ export default function App() {
                 {collisions.pocketIssues.slice(0, 2).map((pi) => (
                   <div key={pi.id} className="truncate text-amber-800">
                     {pi.message}
+                  </div>
+                ))}
+                {collisions.stabilityWarnings.slice(0, 2).map((sw) => (
+                  <div key={sw.id} className="truncate text-amber-800">
+                    {sw.itemName} support only {sw.supportRatioPct}%
+                  </div>
+                ))}
+                {collisions.hazardWarnings.slice(0, 2).map((hw) => (
+                  <div key={hw.id} className="truncate text-amber-800">
+                    {hw.liquidItemName} near {hw.sensitiveItemName} ({hw.distanceCm}cm)
                   </div>
                 ))}
               </div>

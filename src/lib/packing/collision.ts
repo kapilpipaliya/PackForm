@@ -5,14 +5,17 @@ import type {
   CollisionReport,
   FragileViolation,
   GearItem,
+  HazardWarning,
   LockedConflict,
   PlacedItem,
   PocketSpec,
+  StabilityWarning,
   ValidationStatus,
 } from '../../types/packing';
 import {
   EPS,
   FRAGILE_STACK_MAX_WEIGHT_G,
+  boxGapDistance,
   boxesOverlap,
   expandItemInstances,
   getBagInteriorBounds,
@@ -22,19 +25,25 @@ import {
   getOverflowAxes,
   getPocketBounds,
   isRestingOn,
+  placementsActuallyOverlap,
   round2,
   sizesMatch,
 } from './geometry';
 import { computeRotatedExtents } from './orientations';
 import { isExternalPocket, validatePocketGeometry } from './pocketValidation';
 
+const MIN_SUPPORT_RATIO = 0.45;
+const LIQUID_HAZARD_DISTANCE_CM = 1.5;
+
 /**
  * Authoritative global validation across the entire bag:
- * - Broad-phase sweep-and-prune X-sorted pairwise item collision checks (including cross-pocket)
+ * - Broad-phase sweep-and-prune X-sorted pairwise item collision checks (shape-aware & cross-pocket)
  * - Item-to-pocket bounds containment
  * - Item-to-bag-interior-envelope containment (for non-external pockets)
  * - Pocket geometry validation (pocket envelope + pocket-to-pocket overlap)
  * - Hard fragile stacking constraint check
+ * - Support stability ratio check for stacked items (<45% bottom support = warning)
+ * - Liquid-near-electronics/camera separation warning (same pocket within 1.5 cm)
  */
 export function detectCollisions(
   placements: PlacedItem[],
@@ -44,15 +53,18 @@ export function detectCollisions(
   const pairs: CollisionPair[] = [];
   const boundaries: BoundaryViolation[] = [];
   const fragileViolations: FragileViolation[] = [];
+  const stabilityWarnings: StabilityWarning[] = [];
+  const hazardWarnings: HazardWarning[] = [];
+
   const collidingIds = new Set<string>();
   const boundaryIds = new Set<string>();
   const fragileViolationIds = new Set<string>();
+  const unstableIds = new Set<string>();
 
   const pocketById = new Map<string, PocketSpec>(bag.pockets.map((p) => [p.id, p]));
   const bagInterior = getBagInteriorBounds(bag);
   const { issues: pocketIssues, invalidPocketIds } = validatePocketGeometry(bag);
 
-  // Build indexed boxes for sweep-and-prune broad phase along X axis
   const entries = placements.map((p) => ({
     placement: p,
     box: getBoxFromPlacement(p),
@@ -61,15 +73,28 @@ export function detectCollisions(
   }));
   entries.sort((a, b) => a.box.minX - b.box.minX);
 
-  // 1. Pairwise global collision & fragile stacking check (cross-pocket aware)
+  // Track bottom support area for each elevated item in its pocket
+  const supportAreaById = new Map<string, number>();
+
   for (let i = 0; i < entries.length; i++) {
     const a = entries[i];
     for (let j = i + 1; j < entries.length; j++) {
       const b = entries[j];
-      // Broad-phase prune: sorted by minX, so no later box can intersect a on X
-      if (b.box.minX >= a.box.maxX - EPS) break;
 
-      if (boxesOverlap(a.box, b.box, EPS)) {
+      // Broad-phase prune with extra margin for liquid hazard distance check
+      if (b.box.minX > a.box.maxX + LIQUID_HAZARD_DISTANCE_CM) break;
+
+      const overlaps = placementsActuallyOverlap(
+        a.box,
+        b.box,
+        a.item?.shape,
+        b.item?.shape,
+        a.placement.rotationDeg,
+        b.placement.rotationDeg,
+        EPS
+      );
+
+      if (overlaps) {
         const ov = getOverlapExtents(a.box, b.box);
         if (ov.ox > EPS && ov.oy > EPS && ov.oz > EPS) {
           pairs.push({
@@ -89,34 +114,69 @@ export function detectCollisions(
           collidingIds.add(a.placement.instanceId);
           collidingIds.add(b.placement.instanceId);
         }
-      } else {
-        // Hard fragile stacking check (only inside same pocket or physically adjacent)
-        if (a.placement.pocketId === b.placement.pocketId) {
-          const checkFragileStack = (lower: typeof a, upper: typeof b) => {
-            if (!lower.item?.fragile || !upper.item || upper.item.fragile) return;
-            if (upper.item.weightG < FRAGILE_STACK_MAX_WEIGHT_G) return;
-            const sup = isRestingOn(upper.box, lower.box, 0.35);
-            if (sup.resting) {
-              fragileViolations.push({
-                id: `frag::${lower.placement.instanceId}::${upper.placement.instanceId}`,
-                fragileInstanceId: lower.placement.instanceId,
-                fragileItemName: lower.name,
-                heavyInstanceId: upper.placement.instanceId,
-                heavyItemName: upper.name,
-                heavyWeightG: upper.item.weightG,
-              });
-              fragileViolationIds.add(lower.placement.instanceId);
-              fragileViolationIds.add(upper.placement.instanceId);
-            }
-          };
-          checkFragileStack(a, b);
-          checkFragileStack(b, a);
+        continue;
+      }
+
+      if (a.placement.pocketId !== b.placement.pocketId) continue;
+
+      // Support tracking & hard fragile stacking check
+      const checkStack = (lower: typeof a, upper: typeof b) => {
+        const sup = isRestingOn(upper.box, lower.box, 0.35);
+        if (!sup.resting) return;
+        supportAreaById.set(
+          upper.placement.instanceId,
+          (supportAreaById.get(upper.placement.instanceId) ?? 0) + sup.contactArea
+        );
+        if (
+          lower.item?.fragile &&
+          upper.item &&
+          !upper.item.fragile &&
+          upper.item.weightG >= FRAGILE_STACK_MAX_WEIGHT_G
+        ) {
+          fragileViolations.push({
+            id: `frag::${lower.placement.instanceId}::${upper.placement.instanceId}`,
+            fragileInstanceId: lower.placement.instanceId,
+            fragileItemName: lower.name,
+            heavyInstanceId: upper.placement.instanceId,
+            heavyItemName: upper.name,
+            heavyWeightG: upper.item.weightG,
+          });
+          fragileViolationIds.add(lower.placement.instanceId);
+          fragileViolationIds.add(upper.placement.instanceId);
+        }
+      };
+      checkStack(a, b);
+      checkStack(b, a);
+
+      // Liquid-near-electronics/camera separation warning
+      const isLiquid = (it?: GearItem) => it?.category === 'liquids';
+      const isSensitive = (it?: GearItem) =>
+        it?.category === 'electronics' || it?.category === 'camera';
+      const liquidPair =
+        isLiquid(a.item) && isSensitive(b.item)
+          ? { liquid: a, sensitive: b }
+          : isLiquid(b.item) && isSensitive(a.item)
+          ? { liquid: b, sensitive: a }
+          : null;
+      if (liquidPair) {
+        const dist = boxGapDistance(liquidPair.liquid.box, liquidPair.sensitive.box);
+        if (dist <= LIQUID_HAZARD_DISTANCE_CM) {
+          const pocketName = pocketById.get(a.placement.pocketId)?.name ?? 'Pocket';
+          hazardWarnings.push({
+            id: `haz::${liquidPair.liquid.placement.instanceId}::${liquidPair.sensitive.placement.instanceId}`,
+            liquidInstanceId: liquidPair.liquid.placement.instanceId,
+            liquidItemName: liquidPair.liquid.name,
+            sensitiveInstanceId: liquidPair.sensitive.placement.instanceId,
+            sensitiveItemName: liquidPair.sensitive.name,
+            pocketName,
+            distanceCm: dist,
+          });
         }
       }
     }
   }
 
-  // 2. Pocket bounds & bag interior envelope containment checks
+  // Boundary checks & support stability ratio check
   for (const e of entries) {
     const pocket = pocketById.get(e.placement.pocketId);
     if (!pocket) {
@@ -163,15 +223,43 @@ export function detectCollisions(
         boundaryIds.add(e.placement.instanceId);
       }
     }
+
+    // Elevated items inside a pocket should have at least 45% bottom support
+    const elevated = e.box.minY - pb.minY > 0.35;
+    if (elevated) {
+      const footArea = Math.max(0.1, e.placement.size.x * e.placement.size.z);
+      const supported = supportAreaById.get(e.placement.instanceId) ?? 0;
+      const ratio = Math.min(1, supported / footArea);
+      if (ratio < MIN_SUPPORT_RATIO) {
+        stabilityWarnings.push({
+          id: `stab::${e.placement.instanceId}`,
+          instanceId: e.placement.instanceId,
+          itemName: e.name,
+          pocketName: pocket.name,
+          supportRatioPct: Math.round(ratio * 100),
+        });
+        unstableIds.add(e.placement.instanceId);
+      }
+    }
   }
 
-  const hardIssues = pairs.length + boundaries.length + fragileViolations.length;
-  const totalIssues = hardIssues + pocketIssues.length;
+  const totalIssues =
+    pairs.length +
+    boundaries.length +
+    fragileViolations.length +
+    pocketIssues.length +
+    stabilityWarnings.length +
+    hazardWarnings.length;
 
   let status: ValidationStatus = 'valid';
   if (pairs.length > 0 || boundaries.length > 0) {
     status = 'invalid';
-  } else if (fragileViolations.length > 0 || pocketIssues.length > 0) {
+  } else if (
+    fragileViolations.length > 0 ||
+    pocketIssues.length > 0 ||
+    stabilityWarnings.length > 0 ||
+    hazardWarnings.length > 0
+  ) {
     status = 'warning';
   }
 
@@ -180,9 +268,12 @@ export function detectCollisions(
     boundaries,
     pocketIssues,
     fragileViolations,
+    stabilityWarnings,
+    hazardWarnings,
     collidingIds,
     boundaryIds,
     fragileViolationIds,
+    unstableIds,
     invalidPocketIds,
     status,
     totalIssues,
@@ -191,8 +282,6 @@ export function detectCollisions(
 
 /**
  * Validates existing locked placements before they enter the solver obstacle map.
- * Rejects stale dimensions, missing pockets, out-of-bounds items, and colliding locks
- * explicitly instead of silently preserving corrupted state.
  */
 export function validateLockedPlacements(
   existingPlacements: PlacedItem[],
@@ -237,7 +326,6 @@ export function validateLockedPlacements(
       continue;
     }
 
-    // Verify stored placement dimensions still match current item specification
     const expectedBase = getEffectiveSize(item, applyCompression);
     const expectedSize = computeRotatedExtents(expectedBase, raw.rotationDeg);
     const uncompressedBase = getEffectiveSize(item, false);
@@ -289,7 +377,6 @@ export function validateLockedPlacements(
       }
     }
 
-    // Check against already accepted valid locked items (global across all pockets)
     const collidesWith = acceptedBoxes.find((other) => boxesOverlap(box, other.box, EPS));
     if (collidesWith) {
       const otherName = itemsById.get(collidesWith.placement.itemId)?.name ?? 'another locked item';
