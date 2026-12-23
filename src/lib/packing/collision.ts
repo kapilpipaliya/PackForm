@@ -25,6 +25,7 @@ import {
   getOverlapExtents,
   getOverflowAxes,
   getPocketBounds,
+  getPocketTaperedBoundsAtY,
   isRestingOn,
   placementsActuallyOverlap,
   round2,
@@ -208,6 +209,21 @@ export function detectCollisions(
         maxOverflowCm: pOv.maxOverflowCm,
       });
       boundaryIds.add(e.placement.instanceId);
+    } else if ((pocket.topTaperCm ?? 0) > 0) {
+      const taperBounds = getPocketTaperedBoundsAtY(pocket, e.box.maxY);
+      const tOv = getOverflowAxes(e.box, taperBounds, EPS);
+      if (tOv.axes.length > 0) {
+        boundaries.push({
+          instanceId: e.placement.instanceId,
+          itemName: e.name,
+          pocketId: pocket.id,
+          pocketName: `${pocket.name} opening`,
+          scope: 'pocket_taper',
+          axes: tOv.axes,
+          maxOverflowCm: tOv.maxOverflowCm,
+        });
+        boundaryIds.add(e.placement.instanceId);
+      }
     }
 
     if (!isExternalPocket(pocket)) {

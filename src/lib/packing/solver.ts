@@ -20,6 +20,7 @@ import {
   getBoxFromPlacement,
   getEffectiveSize,
   getPocketBounds,
+  getPocketTaperedBoundsAtY,
   isRestingOn,
   placementsActuallyOverlap,
   round2,
@@ -295,9 +296,17 @@ function evaluateCandidate(params: {
     maxZ: ep.z + s.z,
   };
 
-  // Containment in pocket AND bag interior envelope (for non-external pockets)
+  // Containment in pocket, optional tapered opening, and bag interior envelope
   if (!fitsInBounds(box, pb, EPS)) return null;
+  if ((pocket.topTaperCm ?? 0) > 0) {
+    const taperBounds = getPocketTaperedBoundsAtY(pocket, box.maxY);
+    if (!fitsInBounds(box, taperBounds, EPS)) return null;
+  }
   if (!external && !fitsInBounds(box, bagInterior, EPS + 0.15)) return null;
+
+  // Respect user-selected clearance buffer (negative tolerance expands required gap)
+  const clearance = Math.max(0, Math.min(2, bag.clearanceBufferCm ?? 0));
+  const overlapTol = clearance > 0 ? -clearance : EPS;
 
   let contactArea = 0;
   let bottomSupportArea = 0;
@@ -316,7 +325,7 @@ function evaluateCandidate(params: {
         obs.shape,
         rotationDeg,
         obs.rotationDeg,
-        EPS
+        overlapTol
       )
     ) {
       return null;

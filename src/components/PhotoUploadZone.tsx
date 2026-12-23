@@ -13,6 +13,15 @@ interface PhotoUploadZoneProps {
   compact?: boolean;
 }
 
+const SCALE_REFERENCES = [
+  { id: '', label: 'No scale reference' },
+  { id: 'credit-card', label: 'Credit card (8.56 × 5.4 cm)', hint: 'Scale ref: standard credit card (8.56 x 5.4 cm) visible.' },
+  { id: 'phone', label: 'Smartphone (~15 cm)', hint: 'Scale ref: standard smartphone (~15 x 7.2 cm) visible.' },
+  { id: 'a4', label: 'A4 paper (29.7 × 21 cm)', hint: 'Scale ref: A4 sheet (29.7 x 21 cm) visible.' },
+  { id: 'bottle-750', label: '750 ml bottle (~24 cm)', hint: 'Scale ref: 750 ml bottle (~24 x 7.4 cm) visible.' },
+  { id: 'coin', label: 'Coin / Quarter (~2.4 cm)', hint: 'Scale ref: US quarter (~2.4 cm diameter) visible.' },
+];
+
 export const PhotoUploadZone: React.FC<PhotoUploadZoneProps> = ({
   title,
   subtitle,
@@ -26,6 +35,7 @@ export const PhotoUploadZone: React.FC<PhotoUploadZoneProps> = ({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [dragging, setDragging] = useState(false);
   const [hint, setHint] = useState('');
+  const [scaleRef, setScaleRef] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
 
   const handleFile = async (file: File | undefined) => {
@@ -33,7 +43,9 @@ export const PhotoUploadZone: React.FC<PhotoUploadZoneProps> = ({
     setLocalError(null);
     try {
       const dataUrl = await readImageAsDataUrl(file, 960, 0.84);
-      onImageReady(dataUrl, hint.trim());
+      const refObj = SCALE_REFERENCES.find((r) => r.id === scaleRef);
+      const combinedHint = [refObj?.hint ?? '', hint.trim()].filter(Boolean).join(' ');
+      onImageReady(dataUrl, combinedHint);
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : 'Failed to process image.');
     } finally {
@@ -89,6 +101,20 @@ export const PhotoUploadZone: React.FC<PhotoUploadZoneProps> = ({
           </div>
         </div>
 
+        <select
+          value={scaleRef}
+          onChange={(e) => setScaleRef(e.target.value)}
+          disabled={busy}
+          aria-label="Scale calibration reference object"
+          className="mt-2.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 focus:outline-none focus:border-[#EA580C]"
+        >
+          {SCALE_REFERENCES.map((ref) => (
+            <option key={ref.id || 'none'} value={ref.id}>
+              {ref.label}
+            </option>
+          ))}
+        </select>
+
         {hintPlaceholder && (
           <input
             type="text"
@@ -96,7 +122,7 @@ export const PhotoUploadZone: React.FC<PhotoUploadZoneProps> = ({
             onChange={(e) => setHint(e.target.value)}
             placeholder={hintPlaceholder}
             disabled={busy}
-            className="mt-2.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#EA580C]"
+            className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#EA580C]"
           />
         )}
 

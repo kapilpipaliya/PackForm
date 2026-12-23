@@ -299,7 +299,7 @@ APP_URL="http://localhost:3000"
 | `npm run build` | Builds the production frontend bundle into `dist/` |
 | `npm start` | Runs the production Express server (`node server.ts`) |
 | `npm run lint` | Runs TypeScript type checking (`tsc --noEmit`) |
-| `npm test` | Runs the automated packing engine, persistence, drag-session, and server-guard test suite (`34` tests) |
+| `npm test` | Runs the automated packing engine, fit-realism, airline, persistence, drag-session, and server-guard suite (`40` tests) |
 | `npm run clean` | Removes build artifacts (`dist`, `server.js`) |
 
 ---
@@ -312,12 +312,12 @@ Run the test suite with:
 npm test
 ```
 
-The suite (`src/lib/packing/__tests__/packing.test.ts`) verifies **34** test cases across packing geometry, weight limits, lock integrity, drag synchronization, persistence validation, server guards, and scale (`50` / `100` / `250` item instances):
+The suite (`src/lib/packing/__tests__/packing.test.ts`) verifies **40** test cases across packing geometry, tapered openings, clearance buffers, shape checks, weight limits, airline compliance, trip templates, lock integrity, drag synchronization, persistence validation, server guards, and scale (`50` / `100` / `250` item instances):
 
-- Exact fit, `0.1 cm` pocket overflow, face-touching clearance, `0.1 cm` overlap, and diagonal upright cylinder refinement
-- Overlapping-pocket reporting, default exclusion (`excludedPocketIds`), and cross-pocket collision prevention under `allowInvalidPockets: true`
-- Bag interior envelope overflow, cross-pocket gravity rejection, base-preserving cylinder rotation, and hard fragile-stacking/no-compression rules
-- Authoritative `unpackedInstanceIds` derivation, preset bag × strategy validation matrix, and randomized property tests (standard + rotated mixed shapes)
+- Exact fit, `0.1 cm` pocket overflow, face-touching clearance, `0.1 cm` overlap, diagonal upright cylinder/capsule vs. cylinder/box refinement, and tapered pocket opening (`topTaperCm`) checks
+- Overlapping-pocket reporting, default exclusion (`excludedPocketIds`), cross-pocket collision prevention under `allowInvalidPockets: true`, and `clearanceBufferCm` auto-pack spacing
+- Bag interior envelope overflow, cross-pocket gravity rejection, `findNearestValidPlacement()` collision auto-fix, base-preserving cylinder rotation, and hard fragile-stacking/no-compression rules
+- Authoritative `unpackedInstanceIds` derivation, preset bag × strategy validation matrix, reusable trip templates, airline carry-on compliance (with `bulgeAllowanceCm`), and randomized property tests (standard + rotated mixed shapes)
 - Locked-placement `dimension_mismatch`, `identity_mismatch`, and `duplicate_instance` rejection
 - Bag `maxWeightG` (`invalid`) and `preferredMaxWeightG` (`warning`) checks, multi-quantity extreme loads, and custom `emptyBagCog` overrides
 - Shared relocation support scoring, `< 45%` overhang warnings, liquid-near-electronics hazards, `compareStrategies()`, and Markdown/CSV exports

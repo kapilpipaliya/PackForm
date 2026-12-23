@@ -48,6 +48,8 @@ export interface PocketSpec {
   accessPriority: number; // 1 = quick outer access, 5 = deep main cavity
   /** External side/front pockets may legitimately protrude slightly beyond main shell */
   external?: boolean;
+  /** Optional narrowing of the pocket opening toward its top (cm removed from width and depth at top) */
+  topTaperCm?: number;
   photoUrl?: string;
   description?: string;
   measurementSource?: MeasurementSource;
@@ -65,6 +67,10 @@ export interface BagSpec {
   depth: number;
   /** Shell/padding wall thickness subtracted on each side for interior envelope checks */
   wallThicknessCm?: number;
+  /** Soft-bag front/side bulge allowance added to effective outer depth for carry-on checks (cm) */
+  bulgeAllowanceCm?: number;
+  /** Minimum auto-pack clearance gap between adjacent items in cm (0 = tight, 0.3 = standard, 0.8 = relaxed) */
+  clearanceBufferCm?: number;
   emptyWeightG: number;
   /** Manufacturer-rated structural maximum load (empty bag + cargo) in grams */
   maxWeightG: number;
@@ -150,7 +156,7 @@ export interface BoundaryViolation {
   itemName: string;
   pocketId: string;
   pocketName: string;
-  scope: 'pocket' | 'bag_envelope';
+  scope: 'pocket' | 'bag_envelope' | 'pocket_taper';
   axes: ('left' | 'right' | 'bottom' | 'top' | 'back' | 'front')[];
   maxOverflowCm: number;
 }

@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BAG_PRESETS, DEFAULT_GEAR_ITEMS } from '../../../data/presets.ts';
+import { AIRLINE_POLICIES, evaluateAirlineCompliance } from '../../../data/airlines.ts';
+import { TRIP_TEMPLATES } from '../../../data/tripTemplates.ts';
 import type { BagSpec, GearItem, PlacedItem } from '../../../types/packing.ts';
 import {
   buildPackingCsv,
@@ -10,6 +12,7 @@ import {
   computeRotatedExtents,
   detectCollisions,
   dropItemToSurfaceDetailed,
+  findNearestValidPlacement,
   getEffectiveSize,
   getEmptyBagCenterOfMass,
   placementsActuallyOverlap,
@@ -1191,4 +1194,139 @@ test('performance smoke test: 50, 100, and 250 item instances run cleanly withou
     assert.ok(elapsedMs < 15_000, `${count} instances took too long: ${elapsedMs.toFixed(1)} ms`);
   }
 });
+
+test('tapered pocket opening flags wide upper items and solver avoids tapered mouth overflow', () => {
+  const bag = makeBag({
+    pockets: [
+      {
+        id: 'main',
+        name: 'Tapered Main',
+        type: 'main',
+        width: 24,
+        height: 30,
+        depth: 16,
+        topTaperCm: 8, // top opening narrows to 16 x 8 cm
+        offsetX: 0,
+        offsetY: 1,
+        offsetZ: 0,
+        color: '#3B82F6',
+        accessPriority: 4,
+      },
+    ],
+  });
+  const wideTop = makeItem({ id: 'wide', width: 22, height: 28, depth: 12, allowRotation: false });
+  const badPlacement: PlacedItem = {
+    instanceId: 'wide',
+    itemId: 'wide',
+    copyIndex: 1,
+    pocketId: 'main',
+    position: { x: 0, y: 15, z: 0 }, // maxY=29 near top opening where pocket is ~16.5 cm wide
+    size: { x: 22, y: 28, z: 12 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 1,
+    locked: false,
+    compressed: false,
+  };
+  const report = detectCollisions([badPlacement], bag, new Map([[wideTop.id, wideTop]]));
+  assert.equal(report.status, 'invalid');
+  assert.ok(report.boundaries.some((b) => b.scope === 'pocket_taper'));
+
+  const solved = run3DBinPacking(bag, [wideTop], { strategy: 'volume', applyCompression: false });
+  assert.equal(solved.placements.length, 0);
+});
+
+test('upright cylinder/capsule vs box corner overlap is refined accurately', () => {
+  // Upright cylinder centered at (0,0) with r=5, box corner at (4,4) -> dist = sqrt(32) = 5.66 > 5
+  const cyl = { minX: -5, maxX: 5, minY: 0, maxY: 20, minZ: -5, maxZ: 5 };
+  const boxClear = { minX: 4, maxX: 12, minY: 0, maxY: 12, minZ: 4, maxZ: 12 };
+  assert.equal(
+    placementsActuallyOverlap(cyl, boxClear, 'cylinder', 'box', { x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 0 }),
+    false
+  );
+  assert.equal(
+    placementsActuallyOverlap(cyl, boxClear, 'capsule', 'box', { x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 0 }),
+    false
+  );
+  // Box penetrating side at x=3 -> dist = 3 < 5
+  const boxHit = { minX: 3, maxX: 12, minY: 0, maxY: 12, minZ: -2, maxZ: 2 };
+  assert.equal(
+    placementsActuallyOverlap(cyl, boxHit, 'cylinder', 'box', { x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 0 }),
+    true
+  );
+});
+
+test('clearanceBufferCm enforces spacing gap between packed items', () => {
+  const bag = makeBag({ clearanceBufferCm: 0.8 });
+  const items = [
+    makeItem({ id: 'c1', width: 10, height: 10, depth: 10 }),
+    makeItem({ id: 'c2', width: 10, height: 10, depth: 10 }),
+  ];
+  const res = run3DBinPacking(bag, items, { strategy: 'volume', applyCompression: false });
+  assert.equal(res.placements.length, 2);
+  const [a, b] = res.placements;
+  const dx = Math.max(0, Math.abs(a.position.x - b.position.x) - (a.size.x + b.size.x) / 2);
+  const dy = Math.max(0, Math.abs(a.position.y - b.position.y) - (a.size.y + b.size.y) / 2);
+  const dz = Math.max(0, Math.abs(a.position.z - b.position.z) - (a.size.z + b.size.z) / 2);
+  const gap = Math.hypot(dx, dy, dz);
+  assert.ok(gap >= 0.75, `Expected >= 0.75 cm clearance gap, got ${gap}`);
+});
+
+test('findNearestValidPlacement resolves a colliding item to a valid non-overlapping spot', () => {
+  const bag = makeBag();
+  const a = makeItem({ id: 'a', width: 10, height: 10, depth: 10 });
+  const b = makeItem({ id: 'b', width: 10, height: 10, depth: 10 });
+  const pA: PlacedItem = {
+    instanceId: 'a',
+    itemId: 'a',
+    copyIndex: 1,
+    pocketId: 'main',
+    position: { x: -8, y: 6, z: 0 },
+    size: { x: 10, y: 10, z: 10 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 1,
+    locked: true,
+    compressed: false,
+  };
+  const pBColliding: PlacedItem = {
+    ...pA,
+    instanceId: 'b',
+    itemId: 'b',
+    position: { x: -6, y: 6, z: 0 },
+    locked: false,
+  };
+  const map = new Map([[a.id, a], [b.id, b]]);
+  const fixed = findNearestValidPlacement(pBColliding, [pA, pBColliding], bag, map);
+  assert.equal(fixed.valid, true);
+  const after = detectCollisions([pA, fixed.placement], bag, map);
+  assert.equal(after.pairs.length, 0);
+  assert.equal(after.boundaries.length, 0);
+});
+
+test('evaluateAirlineCompliance accounts for soft-bag bulgeAllowanceCm and weight limits', () => {
+  const bag = makeBag({ width: 35, height: 54, depth: 22, bulgeAllowanceCm: 3 }); // effective 54x35x25
+  const iata = AIRLINE_POLICIES.find((p) => p.id === 'iata-carry')!;
+  const resBulged = evaluateAirlineCompliance(bag, 6500, iata);
+  assert.equal(resBulged.dimsPass, false); // 25 > 23
+
+  const slimBag = makeBag({ width: 35, height: 54, depth: 20, bulgeAllowanceCm: 2 }); // effective 54x35x22
+  const resPass = evaluateAirlineCompliance(slimBag, 6500, iata);
+  assert.equal(resPass.pass, true);
+
+  const lufthansa = AIRLINE_POLICIES.find((p) => p.id === 'lufthansa-carry')!; // 8 kg max
+  const resHeavy = evaluateAirlineCompliance(slimBag, 9200, lufthansa);
+  assert.equal(resHeavy.dimsPass, true);
+  assert.equal(resHeavy.weightPass, false);
+  assert.equal(resHeavy.weightOverG, 1200);
+});
+
+test('all reusable trip templates pack cleanly onto the carry-on preset without errors', () => {
+  const bag = BAG_PRESETS[0];
+  for (const tpl of TRIP_TEMPLATES) {
+    const res = run3DBinPacking(bag, tpl.items, { strategy: 'volume', applyCompression: true });
+    assert.equal(res.collisions.pairs.length, 0, `${tpl.id} had overlaps`);
+    assert.equal(res.collisions.boundaries.length, 0, `${tpl.id} overflowed bounds`);
+    assert.equal(res.collisions.fragileViolations.length, 0, `${tpl.id} broke fragile rule`);
+  }
+});
+
 

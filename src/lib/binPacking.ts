@@ -6,12 +6,14 @@ export {
   boxesOverlap,
   expandItemInstances,
   fitsInBounds,
+  getBagEffectiveOuterDimensions,
   getBagInteriorBounds,
   getBoxFromPlacement,
   getEffectiveSize,
   getOverflowAxes,
   getOverlapExtents,
   getPocketBounds,
+  getPocketTaperedBoundsAtY,
   isRestingOn,
   placementsActuallyOverlap,
   round2,
@@ -23,7 +25,12 @@ export {
 export { computeRotatedExtents, getOrientations, rotatePlacement90 } from './packing/orientations';
 export { isExternalPocket, validatePocketGeometry } from './packing/pocketValidation';
 export { detectCollisions, validateLockedPlacements } from './packing/collision';
-export { dropItemToSurface, dropItemToSurfaceDetailed, type GravityDropResult } from './packing/gravity';
+export {
+  dropItemToSurface,
+  dropItemToSurfaceDetailed,
+  findNearestValidPlacement,
+  type GravityDropResult,
+} from './packing/gravity';
 export { computeMetrics, getEmptyBagCenterOfMass } from './packing/metrics';
 export { compareStrategies, findNearestPocketId, run3DBinPacking } from './packing/solver';
 export { buildPackingCsv, buildPackingMarkdown } from './packing/export';

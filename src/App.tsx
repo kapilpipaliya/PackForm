@@ -12,8 +12,11 @@ import {
   Redo2,
   RotateCw,
   Scan,
+  Scissors,
+  Tag,
   Undo2,
   Unlock,
+  Wand2,
 } from 'lucide-react';
 import { BAG_PRESETS, DEFAULT_GEAR_ITEMS } from './data/presets';
 import {
@@ -22,6 +25,7 @@ import {
   detectCollisions,
   dropItemToSurfaceDetailed,
   expandItemInstances,
+  findNearestValidPlacement,
   rotatePlacement90,
   run3DBinPacking,
 } from './lib/binPacking';
@@ -161,10 +165,13 @@ export default function App() {
   const [activePocketId, setActivePocketId] = useState<string | null>(null);
   const [xrayMode, setXrayMode] = useState(false);
   const [explodeAmount, setExplodeAmount] = useState(0);
+  const [cutawayRatio, setCutawayRatio] = useState(0);
+  const [showLabels, setShowLabels] = useState(false);
   const [showGrid, setShowGrid] = useState(true);
   const [showCoG, setShowCoG] = useState(false);
   const [showBagPhoto, setShowBagPhoto] = useState(true);
   const [dragAxisMode, setDragAxisMode] = useState<'xz' | 'y'>('xz');
+  const captureScreenshotRef = useRef<(() => string | null) | null>(null);
   const [cameraPresetRequest, setCameraPresetRequest] = useState<{
     preset: CameraPreset;
     seq: number;
@@ -201,6 +208,8 @@ export default function App() {
           h: bag.height,
           d: bag.depth,
           wt: bag.wallThicknessCm,
+          ba: bag.bulgeAllowanceCm ?? 0,
+          cb: bag.clearanceBufferCm ?? 0,
           ew: bag.emptyWeightG,
           mw: bag.maxWeightG,
           pw: bag.preferredMaxWeightG,
@@ -215,6 +224,7 @@ export default function App() {
             p.offsetY,
             p.offsetZ,
             p.external,
+            p.topTaperCm ?? 0,
             p.accessPriority,
           ]),
         },
@@ -436,6 +446,21 @@ export default function App() {
     commitPlacements(next);
   }, [selectedInstanceId, bag, itemsById, commitPlacements]);
 
+  const handleFixOverlapSelected = useCallback(() => {
+    if (!selectedInstanceId) return;
+    const current = dragHistoryRef.current.current;
+    const target = current.find((p) => p.instanceId === selectedInstanceId);
+    if (!target) return;
+    const res = findNearestValidPlacement(target, current, bag, itemsById);
+    if (!res.valid) {
+      setStatusNotice(res.reason ?? 'Could not find a valid non-overlapping spot in this pocket.');
+      return;
+    }
+    setStatusNotice(null);
+    const next = current.map((p) => (p.instanceId === selectedInstanceId ? res.placement : p));
+    commitPlacements(next);
+  }, [selectedInstanceId, bag, itemsById, commitPlacements]);
+
   const handleDropAllGravity = useCallback(() => {
     const sorted = [...dragHistoryRef.current.current].sort((a, b) => a.position.y - b.position.y);
     const settled: PlacedItem[] = [];
@@ -650,6 +675,12 @@ export default function App() {
                     setItems(next);
                     runPack(bag, next, strategy, applyCompression, true);
                   }}
+                  onReplaceItems={(nextItems, label) => {
+                    setItems(nextItems);
+                    setSelectedInstanceId(null);
+                    runPack(bag, nextItems, strategy, applyCompression, false);
+                    setStatusNotice(`Loaded "${label}" template (${nextItems.length} items).`);
+                  }}
                   onUpdateItem={(itemId, patch) => {
                     const dimEdited =
                       'width' in patch ||
@@ -734,6 +765,8 @@ export default function App() {
                   placements={placements}
                   unpackedInstanceIds={unpackedInstanceIds}
                   metrics={metrics}
+                  strategy={strategy}
+                  applyCompression={applyCompression}
                   snapshots={snapshots}
                   onSaveSnapshot={(label) => {
                     const snap: PackingSnapshot = {
@@ -762,6 +795,21 @@ export default function App() {
                   onSelectInstance={(id) => {
                     setSelectedInstanceId(id);
                   }}
+                  onImportWorkspace={(ws) => {
+                    setBag(ws.bag);
+                    setItems(ws.items);
+                    setStrategy(ws.strategy);
+                    setApplyCompression(ws.applyCompression);
+                    setSnapshots(ws.snapshots);
+                    setSelectedInstanceId(null);
+                    if (ws.placements) {
+                      commitPlacements(ws.placements, computeUnpackedFromState(ws.items, ws.placements));
+                    } else {
+                      runPack(ws.bag, ws.items, ws.strategy, ws.applyCompression, false);
+                    }
+                    setStatusNotice(`Imported workspace backup "${ws.bag.name}".`);
+                  }}
+                  onCaptureScreenshot={() => captureScreenshotRef.current?.() ?? null}
                 />
               )}
             </div>
@@ -783,6 +831,9 @@ export default function App() {
             onDragEnd={handleDragEnd}
             xrayMode={xrayMode}
             explodeAmount={explodeAmount}
+            cutawayRatio={cutawayRatio}
+            showLabels={showLabels}
+            captureRef={captureScreenshotRef}
             showGrid={showGrid}
             showCoG={showCoG}
             showBagPhoto={showBagPhoto}
@@ -838,6 +889,12 @@ export default function App() {
                 icon={<Crosshair className="w-3.5 h-3.5" />}
               />
               <ViewportToggle
+                active={showLabels}
+                onClick={() => setShowLabels((v) => !v)}
+                label="Labels"
+                icon={<Tag className="w-3.5 h-3.5" />}
+              />
+              <ViewportToggle
                 active={dragAxisMode === 'y'}
                 onClick={() => setDragAxisMode((m) => (m === 'xz' ? 'y' : 'xz'))}
                 label={dragAxisMode === 'y' ? 'Lift Y' : 'Move XZ'}
@@ -858,7 +915,22 @@ export default function App() {
                 value={explodeAmount}
                 onChange={(e) => setExplodeAmount(parseFloat(e.target.value))}
                 aria-label="Explode pockets view"
-                className="cad-slider w-16"
+                className="cad-slider w-14"
+              />
+              <span aria-hidden="true" className="text-slate-200">|</span>
+              <Scissors className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <span className="text-[11px] font-medium text-slate-600 whitespace-nowrap">
+                Cutaway
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={0.95}
+                step={0.02}
+                value={cutawayRatio}
+                onChange={(e) => setCutawayRatio(parseFloat(e.target.value))}
+                aria-label="Cutaway depth slice"
+                className="cad-slider w-14"
               />
             </div>
 
@@ -970,6 +1042,17 @@ export default function App() {
               >
                 <ArrowDownToLine className="w-3.5 h-3.5" /> Drop
               </button>
+              {(collisions.collidingIds.has(selectedPlacement.instanceId) ||
+                collisions.boundaryIds.has(selectedPlacement.instanceId)) && (
+                <button
+                  type="button"
+                  onClick={handleFixOverlapSelected}
+                  title="Move item to nearest valid non-overlapping spot"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[#EA580C]/40 bg-[#EA580C]/10 hover:bg-[#EA580C]/15 text-[#C2410C] font-semibold whitespace-nowrap"
+                >
+                  <Wand2 className="w-3.5 h-3.5" /> Fix overlap
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => handleToggleLock(selectedPlacement.instanceId)}

@@ -56,6 +56,39 @@ export function getPocketBounds(pocket: PocketSpec): AABB {
   };
 }
 
+/**
+ * Computes effective pocket bounds at height `sampleY` when `pocket.topTaperCm > 0`.
+ * Linearly narrows usable width and depth toward the pocket opening (top).
+ */
+export function getPocketTaperedBoundsAtY(pocket: PocketSpec, sampleY: number): AABB {
+  const base = getPocketBounds(pocket);
+  const taper = Math.max(0, Math.min(pocket.width - 2, pocket.depth - 2, pocket.topTaperCm ?? 0));
+  if (taper <= 0) return base;
+  const ratio = Math.max(0, Math.min(1, (sampleY - base.minY) / Math.max(0.1, pocket.height)));
+  const inset = (taper * ratio) / 2;
+  return {
+    minX: round2(base.minX + inset),
+    maxX: round2(base.maxX - inset),
+    minY: base.minY,
+    maxY: base.maxY,
+    minZ: round2(base.minZ + inset),
+    maxZ: round2(base.maxZ - inset),
+  };
+}
+
+/**
+ * Outer bag dimensions including optional soft-bag bulge allowance on depth
+ * (used for carry-on / personal-item sizer checks).
+ */
+export function getBagEffectiveOuterDimensions(bag: BagSpec): Vec3 {
+  const bulge = Math.max(0, bag.bulgeAllowanceCm ?? 0);
+  return {
+    x: round2(bag.width),
+    y: round2(bag.height),
+    z: round2(bag.depth + bulge),
+  };
+}
+
 export function getBoxFromPlacement(p: PlacedItem): AABB {
   return {
     minX: p.position.x - p.size.x / 2,
@@ -194,9 +227,9 @@ export function boxGapDistance(a: AABB, b: AABB): number {
 }
 
 /**
- * Refined shape-aware overlap check. First runs exact AABB overlap; for two upright
- * cylinders sharing the vertical axis, checks true elliptical radial separation so
- * diagonal bottle corner clearance does not trigger false-positive collisions.
+ * Refined shape-aware overlap check. First runs exact AABB overlap (with optional
+ * negative tolerance for solver clearance buffer); then refines horizontal cross-sections
+ * for upright cylinders/capsules against each other or against rectangular boxes.
  */
 export function placementsActuallyOverlap(
   boxA: AABB,
@@ -211,13 +244,13 @@ export function placementsActuallyOverlap(
 
   const isUpright = (r?: Vec3) =>
     !r || (Math.abs(r.x % 180) < 1 && Math.abs(r.z % 180) < 1);
+  const isRound = (s?: string) => s === 'cylinder' || s === 'capsule';
 
-  if (
-    shapeA === 'cylinder' &&
-    shapeB === 'cylinder' &&
-    isUpright(rotA) &&
-    isUpright(rotB)
-  ) {
+  const aRound = isRound(shapeA) && isUpright(rotA);
+  const bRound = isRound(shapeB) && isUpright(rotB);
+
+  // Upright cylinder/capsule vs upright cylinder/capsule (Minkowski ellipse distance)
+  if (aRound && bRound) {
     const cAx = (boxA.minX + boxA.maxX) / 2;
     const cAz = (boxA.minZ + boxA.maxZ) / 2;
     const cBx = (boxB.minX + boxB.maxX) / 2;
@@ -228,10 +261,24 @@ export function placementsActuallyOverlap(
     const rBz = (boxB.maxZ - boxB.minZ) / 2;
     const dx = cAx - cBx;
     const dz = cAz - cBz;
-    // Normalized Minkowski ellipse distance
     const sumRx = Math.max(0.01, rAx + rBx - tol);
     const sumRz = Math.max(0.01, rAz + rBz - tol);
     return (dx * dx) / (sumRx * sumRx) + (dz * dz) / (sumRz * sumRz) < 1;
+  }
+
+  // Upright cylinder/capsule vs box/flat (closest point on AABB to normalized ellipse)
+  if (aRound !== bRound) {
+    const roundBox = aRound ? boxA : boxB;
+    const rectBox = aRound ? boxB : boxA;
+    const cx = (roundBox.minX + roundBox.maxX) / 2;
+    const cz = (roundBox.minZ + roundBox.maxZ) / 2;
+    const rx = Math.max(0.01, (roundBox.maxX - roundBox.minX) / 2 - tol);
+    const rz = Math.max(0.01, (roundBox.maxZ - roundBox.minZ) / 2 - tol);
+    const closestX = Math.max(rectBox.minX, Math.min(cx, rectBox.maxX));
+    const closestZ = Math.max(rectBox.minZ, Math.min(cz, rectBox.maxZ));
+    const nx = (cx - closestX) / rx;
+    const nz = (cz - closestZ) / rz;
+    return nx * nx + nz * nz < 1;
   }
 
   return true;

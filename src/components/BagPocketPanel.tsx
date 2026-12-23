@@ -516,6 +516,33 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
             />
           </div>
         </div>
+
+        <div className="pt-1 grid grid-cols-2 gap-2">
+          <DimensionField
+            label="Bulge allowance (cm)"
+            value={bag.bulgeAllowanceCm ?? 0}
+            min={0}
+            max={8}
+            step={0.5}
+            onChange={(v) => onUpdateBag({ ...bag, bulgeAllowanceCm: v })}
+          />
+          <label className="block">
+            <span className="text-[10px] text-slate-500 block leading-tight mb-0.5">
+              Auto-pack clearance
+            </span>
+            <select
+              value={String(bag.clearanceBufferCm ?? 0)}
+              onChange={(e) =>
+                onUpdateBag({ ...bag, clearanceBufferCm: parseFloat(e.target.value) || 0 })
+              }
+              className="w-full rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-900 focus:outline-none focus:border-[#EA580C]"
+            >
+              <option value="0">Tight (0 cm)</option>
+              <option value="0.3">Standard (0.3 cm)</option>
+              <option value="0.8">Relaxed (0.8 cm)</option>
+            </select>
+          </label>
+        </div>
       </section>
 
       {/* Pockets list & photo upload */}
@@ -686,6 +713,28 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
                         step={0.5}
                         onChange={(v) => updatePocketField(pocket.id, { offsetZ: v })}
                       />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 items-end">
+                      <DimensionField
+                        label="Opening taper (cm)"
+                        value={pocket.topTaperCm ?? 0}
+                        min={0}
+                        max={Math.max(0, Math.min(pocket.width, pocket.depth) - 3)}
+                        step={0.5}
+                        onChange={(v) => updatePocketField(pocket.id, { topTaperCm: v })}
+                      />
+                      <label className="flex items-center gap-1.5 text-[11px] text-slate-600 pb-1.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(pocket.external)}
+                          onChange={(e) =>
+                            updatePocketField(pocket.id, { external: e.target.checked })
+                          }
+                          className="accent-[#EA580C]"
+                        />
+                        External pocket
+                      </label>
                     </div>
 
                     {pocket.measurementSource === 'ai_estimate' && (

@@ -18,6 +18,7 @@ import type {
   PlacedItem,
 } from '../types/packing';
 import { ITEM_COLORS } from '../data/presets';
+import { TRIP_TEMPLATES } from '../data/tripTemplates';
 import { analyzePhotoWithAI } from '../lib/imageUtils';
 import { PhotoUploadZone } from './PhotoUploadZone';
 
@@ -29,6 +30,7 @@ interface ItemsPanelProps {
   unpackedInstanceIds: string[];
   selectedInstanceId: string | null;
   onAddItems: (newItems: GearItem[]) => void;
+  onReplaceItems: (nextItems: GearItem[], label: string) => void;
   onUpdateItem: (itemId: string, patch: Partial<GearItem>) => void;
   onDeleteItem: (itemId: string) => void;
   onSaveItemToLibrary: (item: GearItem) => void;
@@ -64,6 +66,7 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
   unpackedInstanceIds,
   selectedInstanceId,
   onAddItems,
+  onReplaceItems,
   onUpdateItem,
   onDeleteItem,
   onSaveItemToLibrary,
@@ -221,6 +224,36 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
             Added {lastDetectedCount} {lastDetectedCount === 1 ? 'item' : 'items'} and re-packed in 3D.
           </div>
         )}
+      </section>
+
+      {/* Reusable trip templates */}
+      <section className="pt-3 border-t border-slate-200 space-y-2">
+        <div className="flex items-baseline justify-between">
+          <h3 className="text-[13px] font-semibold text-slate-900">Trip templates</h3>
+          <span className="text-[10px] text-slate-400">Replaces current list</span>
+        </div>
+        <div className="grid grid-cols-2 gap-1.5">
+          {TRIP_TEMPLATES.map((tpl) => (
+            <button
+              key={tpl.id}
+              type="button"
+              onClick={() =>
+                onReplaceItems(
+                  tpl.items.map((it) => ({ ...it, preferredPocketId: 'auto' })),
+                  tpl.name
+                )
+              }
+              className="text-left rounded-lg border border-slate-200 bg-white px-2.5 py-2 hover:border-[#EA580C] hover:bg-slate-50 transition-colors"
+            >
+              <div className="text-[11px] font-semibold text-slate-800 leading-tight">
+                {tpl.name}
+              </div>
+              <div className="text-[10px] text-slate-400 mt-0.5 leading-snug line-clamp-1">
+                {tpl.items.reduce((s, it) => s + it.quantity, 0)} pcs
+              </div>
+            </button>
+          ))}
+        </div>
       </section>
 
       {/* Manual add item toggle */}

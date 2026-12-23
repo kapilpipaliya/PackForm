@@ -8,9 +8,11 @@ import {
   Engine,
   HemisphericLight,
   LinesMesh,
+  Matrix,
   Mesh,
   MeshBuilder,
   PBRMaterial,
+  Plane,
   PointerDragBehavior,
   PointerEventTypes,
   Quaternion,
@@ -55,6 +57,9 @@ interface BabylonViewportProps {
   snapToGrid: boolean;
   playbackStepLimit: number | null; // null = show all
   cameraPresetRequest: { preset: CameraPreset; seq: number } | null;
+  cutawayRatio?: number; // 0 = off, 0.05..0.95 = slice from front toward back
+  showLabels?: boolean;
+  captureRef?: React.MutableRefObject<(() => string | null) | null>;
 }
 
 function hexToColor3(hex: string, fallback = '#64748B'): Color3 {
@@ -194,8 +199,28 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
   snapToGrid,
   playbackStepLimit,
   cameraPresetRequest,
+  cutawayRatio = 0,
+  showLabels = false,
+  captureRef,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const labelNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const labelStateRef = useRef({
+    showLabels,
+    placements,
+    items,
+    bag,
+    explodeAmount,
+    playbackStepLimit,
+  });
+  labelStateRef.current = {
+    showLabels,
+    placements,
+    items,
+    bag,
+    explodeAmount,
+    playbackStepLimit,
+  };
   const [webglError, setWebglError] = useState<string | null>(null);
   const [shiftHeld, setShiftHeld] = useState(false);
 
@@ -400,6 +425,56 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
       }
     });
 
+    scene.onAfterRenderObservable.add(() => {
+      const ls = labelStateRef.current;
+      if (!ls.showLabels || labelNodesRef.current.size === 0) return;
+      const rw = engine.getRenderWidth();
+      const rh = engine.getRenderHeight();
+      const dpr = engine.getHardwareScalingLevel();
+      const transform = scene.getTransformMatrix();
+      const viewport = camera.viewport.toGlobal(rw, rh);
+      const pocketMap = new Map(ls.bag.pockets.map((p) => [p.id, p]));
+
+      for (const pl of ls.placements) {
+        const node = labelNodesRef.current.get(pl.instanceId);
+        if (!node) continue;
+        if (ls.playbackStepLimit !== null && pl.packOrder > ls.playbackStepLimit) {
+          node.style.opacity = '0';
+          continue;
+        }
+        const mesh = itemMeshMapRef.current.get(pl.instanceId);
+        const pocket = pocketMap.get(pl.pocketId);
+        const exp = pocket ? getPocketExplodeOffset(pocket, ls.bag, ls.explodeAmount) : Vector3.Zero();
+        const worldPos = mesh
+          ? mesh.position.add(new Vector3(0, pl.size.y / 2 + 1.2, 0))
+          : new Vector3(
+              pl.position.x + exp.x,
+              pl.position.y + exp.y + pl.size.y / 2 + 1.2,
+              pl.position.z + exp.z
+            );
+        const projected = Vector3.Project(worldPos, Matrix.Identity(), transform, viewport);
+        if (projected.z < 0 || projected.z > 1) {
+          node.style.opacity = '0';
+          continue;
+        }
+        const px = projected.x * dpr;
+        const py = projected.y * dpr;
+        node.style.opacity = '1';
+        node.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0) translate(-50%, -100%)`;
+      }
+    });
+
+    if (captureRef) {
+      captureRef.current = () => {
+        try {
+          scene.render();
+          return canvas.toDataURL('image/png');
+        } catch {
+          return null;
+        }
+      };
+    }
+
     engine.runRenderLoop(() => {
       scene.render();
     });
@@ -410,6 +485,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
     resizeObserver.observe(canvas);
 
     return () => {
+      if (captureRef) captureRef.current = null;
       resizeObserver.disconnect();
       canvas.removeEventListener('webglcontextlost', onContextLost);
       canvas.removeEventListener('webglcontextrestored', onContextRestored);
@@ -419,6 +495,20 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
       engine.dispose();
     };
   }, []);
+
+  // Z-depth cutaway clipping plane (slices front-to-back to inspect interior layers)
+  useEffect(() => {
+    const scene = sceneRef.current;
+    if (!scene) return;
+    if (!cutawayRatio || cutawayRatio <= 0.01) {
+      scene.clipPlane = null;
+      return;
+    }
+    const maxZ = bag.depth / 2 + 6;
+    const minZ = -bag.depth / 2 + 2;
+    const zCut = maxZ - Math.min(0.95, cutawayRatio) * (maxZ - minZ);
+    scene.clipPlane = new Plane(0, 0, 1, -zCut);
+  }, [cutawayRatio, bag.depth]);
 
   // Toggle grid visibility
   useEffect(() => {
@@ -1051,11 +1141,40 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
     );
   }
 
+  const itemById = new Map(items.map((it) => [it.id, it]));
+
   return (
-    <canvas
-      ref={canvasRef}
-      className="w-full h-full block outline-none touch-none"
-      aria-label="Interactive 3D bag packing viewport rendered with Babylon.js"
-    />
+    <div className="relative w-full h-full overflow-hidden">
+      <canvas
+        ref={canvasRef}
+        className="w-full h-full block outline-none touch-none"
+        aria-label="Interactive 3D bag packing viewport rendered with Babylon.js"
+      />
+      {showLabels && (
+        <div className="pointer-events-none absolute inset-0 overflow-hidden">
+          {placements.map((pl) => {
+            const it = itemById.get(pl.itemId);
+            if (!it) return null;
+            return (
+              <div
+                key={pl.instanceId}
+                ref={(el) => {
+                  if (el) labelNodesRef.current.set(pl.instanceId, el);
+                  else labelNodesRef.current.delete(pl.instanceId);
+                }}
+                style={{ opacity: 0 }}
+                className="absolute left-0 top-0 rounded bg-white/90 border border-slate-300/80 px-1.5 py-0.5 shadow-sm text-[10px] leading-tight text-slate-900 whitespace-nowrap"
+              >
+                <span className="font-medium">{it.name}</span>
+                <span className="font-mono tabular-nums text-slate-500 ml-1">
+                  {it.weightG >= 1000 ? `${(it.weightG / 1000).toFixed(1)}kg` : `${it.weightG}g`}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
   );
 };
+
