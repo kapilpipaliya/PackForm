@@ -1,0 +1,646 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  Lock,
+  Plus,
+  Search,
+  Trash2,
+  Unlock,
+} from 'lucide-react';
+import type {
+  BagSpec,
+  GearItem,
+  ItemCategory,
+  ItemShape,
+  PlacedItem,
+} from '../types/packing';
+import { ITEM_COLORS } from '../data/presets';
+import { analyzePhotoWithAI } from '../lib/imageUtils';
+import { PhotoUploadZone } from './PhotoUploadZone';
+
+interface ItemsPanelProps {
+  bag: BagSpec;
+  items: GearItem[];
+  placements: PlacedItem[];
+  unpackedInstanceIds: string[];
+  selectedInstanceId: string | null;
+  onAddItems: (newItems: GearItem[]) => void;
+  onUpdateItem: (itemId: string, patch: Partial<GearItem>) => void;
+  onDeleteItem: (itemId: string) => void;
+  onSelectInstance: (instanceId: string | null) => void;
+  onToggleLock: (instanceId: string) => void;
+}
+
+const SHAPES: Array<{ value: ItemShape; label: string }> = [
+  { value: 'box', label: 'Box / Cube' },
+  { value: 'cylinder', label: 'Cylinder' },
+  { value: 'capsule', label: 'Capsule / Roll' },
+  { value: 'flat', label: 'Flat Slab' },
+];
+
+const CATEGORIES: Array<{ value: ItemCategory; label: string }> = [
+  { value: 'apparel', label: 'Apparel' },
+  { value: 'electronics', label: 'Electronics' },
+  { value: 'toiletries', label: 'Toiletries' },
+  { value: 'footwear', label: 'Footwear' },
+  { value: 'liquids', label: 'Liquids' },
+  { value: 'camera', label: 'Camera' },
+  { value: 'documents', label: 'Documents' },
+  { value: 'accessories', label: 'Accessories' },
+  { value: 'gear', label: 'Gear' },
+];
+
+export const ItemsPanel: React.FC<ItemsPanelProps> = ({
+  bag,
+  items,
+  placements,
+  unpackedInstanceIds,
+  selectedInstanceId,
+  onAddItems,
+  onUpdateItem,
+  onDeleteItem,
+  onSelectInstance,
+  onToggleLock,
+}) => {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [search, setSearch] = useState('');
+  const [filterPocket, setFilterPocket] = useState<string>('all');
+  const [expandedItemId, setExpandedItemId] = useState<string | null>(null);
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [lastDetectedCount, setLastDetectedCount] = useState<number | null>(null);
+
+  const [draft, setDraft] = useState({
+    name: '',
+    width: 18,
+    height: 10,
+    depth: 8,
+    weightG: 350,
+    shape: 'box' as ItemShape,
+    category: 'gear' as ItemCategory,
+    color: ITEM_COLORS[0],
+    preferredPocketId: 'auto' as string | 'auto',
+    fragile: false,
+    compressible: false,
+    keepUpright: false,
+  });
+
+  const placementByItemId = useMemo(() => {
+    const map = new Map<string, PlacedItem[]>();
+    for (const pl of placements) {
+      const list = map.get(pl.itemId) ?? [];
+      list.push(pl);
+      map.set(pl.itemId, list);
+    }
+    return map;
+  }, [placements]);
+
+  const unpackedSet = useMemo(() => new Set(unpackedInstanceIds), [unpackedInstanceIds]);
+
+  const filteredItems = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return items.filter((it) => {
+      if (q && !it.name.toLowerCase().includes(q) && !it.category.includes(q)) return false;
+      if (filterPocket === 'unpacked') {
+        const list = placementByItemId.get(it.id) ?? [];
+        return list.length < it.quantity;
+      }
+      if (filterPocket !== 'all') {
+        const list = placementByItemId.get(it.id) ?? [];
+        return list.some((p) => p.pocketId === filterPocket) || it.preferredPocketId === filterPocket;
+      }
+      return true;
+    });
+  }, [items, search, filterPocket, placementByItemId]);
+
+  const handlePhotoUpload = async (dataUrl: string, hint: string) => {
+    setBusy(true);
+    setError(null);
+    setLastDetectedCount(null);
+    try {
+      const detected = await analyzePhotoWithAI('items', dataUrl, hint);
+      if (!Array.isArray(detected) || detected.length === 0) {
+        throw new Error('No packable items could be identified in this photo.');
+      }
+      const created: GearItem[] = detected.map((d, idx) => ({
+        id: `item-${Date.now()}-${idx}`,
+        name: d.name || `Item ${idx + 1}`,
+        category: d.category || 'gear',
+        shape: d.shape || 'box',
+        width: d.width,
+        height: d.height,
+        depth: d.depth,
+        weightG: d.weightG,
+        color: d.color || ITEM_COLORS[(items.length + idx) % ITEM_COLORS.length],
+        allowRotation: d.allowRotation ?? true,
+        keepUpright: d.keepUpright ?? false,
+        fragile: d.fragile ?? false,
+        compressible: d.compressible ?? false,
+        compressionRatio: d.compressible ? Math.min(0.35, Math.max(0.1, d.compressionRatio || 0.2)) : 0,
+        preferredPocketId: 'auto',
+        quantity: 1,
+        photoUrl: detected.length === 1 ? dataUrl : undefined,
+        notes: d.notes,
+      }));
+      onAddItems(created);
+      setLastDetectedCount(created.length);
+      if (created.length === 1) {
+        setExpandedItemId(created[0].id);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Item photo analysis failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateManual = (e: React.FormEvent) => {
+    e.preventDefault();
+    const newItem: GearItem = {
+      id: `item-${Date.now()}`,
+      name: draft.name.trim() || 'Custom Item',
+      category: draft.category,
+      shape: draft.shape,
+      width: draft.width,
+      height: draft.height,
+      depth: draft.depth,
+      weightG: draft.weightG,
+      color: draft.color,
+      allowRotation: !draft.keepUpright,
+      keepUpright: draft.keepUpright,
+      fragile: draft.fragile,
+      compressible: draft.compressible,
+      compressionRatio: draft.compressible ? 0.2 : 0,
+      preferredPocketId: draft.preferredPocketId,
+      quantity: 1,
+    };
+    onAddItems([newItem]);
+    setDraft((prev) => ({
+      ...prev,
+      name: '',
+      color: ITEM_COLORS[(items.length + 1) % ITEM_COLORS.length],
+    }));
+    setShowAddForm(false);
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Multi-item photo detection */}
+      <section className="space-y-2">
+        <div className="flex items-baseline justify-between">
+          <h2 className="text-[13px] font-semibold text-slate-900">Item photo scan</h2>
+          <span className="text-[11px] text-slate-400">Single or flat-lay</span>
+        </div>
+        <PhotoUploadZone
+          title="Upload item or flat-lay photo"
+          subtitle="Detects multiple items and estimates size, weight, shape, and fragility."
+          buttonLabel="Detect items"
+          hintPlaceholder="Optional scale hint, e.g. next to a phone or 1L bottle"
+          busy={busy}
+          error={error}
+          onImageReady={handlePhotoUpload}
+        />
+        {lastDetectedCount !== null && (
+          <div className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+            Added {lastDetectedCount} {lastDetectedCount === 1 ? 'item' : 'items'} and re-packed in 3D.
+          </div>
+        )}
+      </section>
+
+      {/* Manual add item toggle */}
+      <section className="pt-3 border-t border-slate-200">
+        <div className="flex items-center justify-between mb-2.5">
+          <h3 className="text-[13px] font-semibold text-slate-900">
+            Gear list ({items.reduce((s, it) => s + it.quantity, 0)})
+          </h3>
+          <button
+            type="button"
+            onClick={() => setShowAddForm((v) => !v)}
+            className="inline-flex items-center gap-1 text-xs font-medium text-[#EA580C] hover:text-[#C2410C]"
+          >
+            <Plus className="w-3.5 h-3.5" /> {showAddForm ? 'Cancel' : 'Add manually'}
+          </button>
+        </div>
+
+        {showAddForm && (
+          <form
+            onSubmit={handleCreateManual}
+            className="mb-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2.5"
+          >
+            <input
+              type="text"
+              placeholder="Item name (e.g. Sony Headphones)"
+              value={draft.name}
+              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:border-[#EA580C]"
+              required
+            />
+            <div className="grid grid-cols-3 gap-1.5">
+              <MiniNum label="W (cm)" val={draft.width} set={(v) => setDraft({ ...draft, width: v })} />
+              <MiniNum label="H (cm)" val={draft.height} set={(v) => setDraft({ ...draft, height: v })} />
+              <MiniNum label="D (cm)" val={draft.depth} set={(v) => setDraft({ ...draft, depth: v })} />
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <MiniNum
+                label="Weight (g)"
+                val={draft.weightG}
+                min={10}
+                max={15000}
+                step={25}
+                set={(v) => setDraft({ ...draft, weightG: Math.round(v) })}
+              />
+              <label className="block">
+                <span className="text-[10px] text-slate-500 block mb-0.5">Shape</span>
+                <select
+                  value={draft.shape}
+                  onChange={(e) => setDraft({ ...draft, shape: e.target.value as ItemShape })}
+                  className="w-full rounded-md border border-slate-200 bg-white px-2 py-1 text-xs focus:outline-none focus:border-[#EA580C]"
+                >
+                  {SHAPES.map((s) => (
+                    <option key={s.value} value={s.value}>
+                      {s.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <label className="block">
+                <span className="text-[10px] text-slate-500 block mb-0.5">Category</span>
+                <select
+                  value={draft.category}
+                  onChange={(e) => setDraft({ ...draft, category: e.target.value as ItemCategory })}
+                  className="w-full rounded-md border border-slate-200 bg-white px-2 py-1 text-xs focus:outline-none focus:border-[#EA580C]"
+                >
+                  {CATEGORIES.map((c) => (
+                    <option key={c.value} value={c.value}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block">
+                <span className="text-[10px] text-slate-500 block mb-0.5">Pocket</span>
+                <select
+                  value={draft.preferredPocketId}
+                  onChange={(e) => setDraft({ ...draft, preferredPocketId: e.target.value })}
+                  className="w-full rounded-md border border-slate-200 bg-white px-2 py-1 text-xs focus:outline-none focus:border-[#EA580C]"
+                >
+                  <option value="auto">Auto assign</option>
+                  {bag.pockets.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <div className="flex flex-wrap gap-3 text-[11px] text-slate-700 pt-0.5">
+              <label className="inline-flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={draft.fragile}
+                  onChange={(e) => setDraft({ ...draft, fragile: e.target.checked })}
+                />
+                Fragile
+              </label>
+              <label className="inline-flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={draft.compressible}
+                  onChange={(e) => setDraft({ ...draft, compressible: e.target.checked })}
+                />
+                Compressible
+              </label>
+              <label className="inline-flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={draft.keepUpright}
+                  onChange={(e) => setDraft({ ...draft, keepUpright: e.target.checked })}
+                />
+                Keep upright
+              </label>
+            </div>
+
+            <button
+              type="submit"
+              className="w-full py-1.5 rounded-lg bg-[#EA580C] text-white text-xs font-semibold hover:bg-[#C2410C] transition-colors"
+            >
+              Add & pack item
+            </button>
+          </form>
+        )}
+
+        {/* Search & filter */}
+        <div className="flex items-center gap-2 mb-2.5">
+          <div className="relative flex-1 min-w-0">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Filter gear…"
+              className="w-full rounded-lg border border-slate-200 bg-white pl-8 pr-2.5 py-1.5 text-xs focus:outline-none focus:border-[#EA580C]"
+            />
+          </div>
+          <select
+            value={filterPocket}
+            onChange={(e) => setFilterPocket(e.target.value)}
+            aria-label="Filter by pocket"
+            className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700 focus:outline-none focus:border-[#EA580C] max-w-[115px]"
+          >
+            <option value="all">All pockets</option>
+            {bag.pockets.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+            <option value="unpacked">Unpacked</option>
+          </select>
+        </div>
+
+        {/* Item cards */}
+        <div className="space-y-1.5">
+          {filteredItems.length === 0 ? (
+            <div className="py-6 text-center text-xs text-slate-400">
+              No items match this filter.
+            </div>
+          ) : (
+            filteredItems.map((item) => {
+              const placedList = placementByItemId.get(item.id) ?? [];
+              const firstPlaced = placedList[0];
+              const isSelected = Boolean(
+                selectedInstanceId && placedList.some((p) => p.instanceId === selectedInstanceId)
+              );
+              const isExpanded = expandedItemId === item.id;
+              const isAnyUnpacked =
+                placedList.length < item.quantity || unpackedSet.has(item.id);
+              const pocketName = firstPlaced
+                ? bag.pockets.find((p) => p.id === firstPlaced.pocketId)?.name ?? 'Bag'
+                : 'Unpacked';
+
+              return (
+                <div
+                  key={item.id}
+                  className={`rounded-lg border bg-white transition-colors ${
+                    isSelected
+                      ? 'border-[#EA580C]'
+                      : isAnyUnpacked
+                      ? 'border-amber-300'
+                      : 'border-slate-200'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 px-2.5 py-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExpandedItemId(isExpanded ? null : item.id);
+                        if (firstPlaced) onSelectInstance(firstPlaced.instanceId);
+                      }}
+                      className="flex items-center gap-2 min-w-0 flex-1 text-left"
+                    >
+                      {item.photoUrl ? (
+                        <img
+                          src={item.photoUrl}
+                          alt={item.name}
+                          referrerPolicy="no-referrer"
+                          className="w-7 h-7 rounded-md object-cover border border-slate-200 shrink-0"
+                        />
+                      ) : (
+                        <span
+                          className="w-3.5 h-3.5 rounded-sm shrink-0 border border-black/10"
+                          style={{ backgroundColor: item.color }}
+                        />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-medium text-slate-900 truncate">
+                            {item.name}
+                          </span>
+                          {item.quantity > 1 && (
+                            <span className="font-mono text-[10px] text-slate-500">
+                              ×{item.quantity}
+                            </span>
+                          )}
+                        </div>
+                        <div className="font-mono tabular-nums text-[10px] text-slate-500 truncate mt-0.5">
+                          {item.width}×{item.height}×{item.depth} cm · {item.weightG}g ·{' '}
+                          <span className={isAnyUnpacked ? 'text-amber-700 font-medium' : ''}>
+                            {isAnyUnpacked ? 'Does not fit' : pocketName}
+                          </span>
+                        </div>
+                      </div>
+                      {isAnyUnpacked && (
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      )}
+                      {isExpanded ? (
+                        <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      )}
+                    </button>
+
+                    {firstPlaced && (
+                      <button
+                        type="button"
+                        onClick={() => onToggleLock(firstPlaced.instanceId)}
+                        title={firstPlaced.locked ? 'Unlock position' : 'Lock position during re-pack'}
+                        className={`p-1 transition-colors shrink-0 ${
+                          firstPlaced.locked
+                            ? 'text-[#EA580C]'
+                            : 'text-slate-300 hover:text-slate-600'
+                        }`}
+                      >
+                        {firstPlaced.locked ? (
+                          <Lock className="w-3.5 h-3.5" />
+                        ) : (
+                          <Unlock className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onDeleteItem(item.id)}
+                      aria-label={`Remove ${item.name}`}
+                      className="p-1 text-slate-300 hover:text-red-600 transition-colors shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  {isExpanded && (
+                    <div className="px-3 pb-3 pt-2 border-t border-slate-100 space-y-2.5">
+                      <div className="grid grid-cols-3 gap-1.5">
+                        <MiniNum
+                          label="W (cm)"
+                          val={item.width}
+                          set={(v) => onUpdateItem(item.id, { width: v })}
+                        />
+                        <MiniNum
+                          label="H (cm)"
+                          val={item.height}
+                          set={(v) => onUpdateItem(item.id, { height: v })}
+                        />
+                        <MiniNum
+                          label="D (cm)"
+                          val={item.depth}
+                          set={(v) => onUpdateItem(item.id, { depth: v })}
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-1.5">
+                        <MiniNum
+                          label="Weight (g)"
+                          val={item.weightG}
+                          min={10}
+                          max={15000}
+                          step={20}
+                          set={(v) => onUpdateItem(item.id, { weightG: Math.round(v) })}
+                        />
+                        <MiniNum
+                          label="Qty"
+                          val={item.quantity}
+                          min={1}
+                          max={10}
+                          step={1}
+                          set={(v) => onUpdateItem(item.id, { quantity: Math.max(1, Math.round(v)) })}
+                        />
+                        <label className="block">
+                          <span className="text-[10px] text-slate-500 block mb-0.5">Shape</span>
+                          <select
+                            value={item.shape}
+                            onChange={(e) =>
+                              onUpdateItem(item.id, { shape: e.target.value as ItemShape })
+                            }
+                            className="w-full rounded-md border border-slate-200 bg-white px-1.5 py-1 text-xs focus:outline-none focus:border-[#EA580C]"
+                          >
+                            {SHAPES.map((s) => (
+                              <option key={s.value} value={s.value}>
+                                {s.label.split(' ')[0]}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+
+                      <label className="block">
+                        <span className="text-[10px] text-slate-500 block mb-0.5">
+                          Preferred pocket
+                        </span>
+                        <select
+                          value={item.preferredPocketId}
+                          onChange={(e) =>
+                            onUpdateItem(item.id, { preferredPocketId: e.target.value })
+                          }
+                          className="w-full rounded-md border border-slate-200 bg-white px-2 py-1 text-xs focus:outline-none focus:border-[#EA580C]"
+                        >
+                          <option value="auto">Auto assign (recommended)</option>
+                          {bag.pockets.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <div className="grid grid-cols-2 gap-y-1.5 gap-x-2 text-[11px] text-slate-700 pt-0.5">
+                        <label className="inline-flex items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={item.allowRotation}
+                            onChange={(e) =>
+                              onUpdateItem(item.id, { allowRotation: e.target.checked })
+                            }
+                          />
+                          Allow rotation
+                        </label>
+                        <label className="inline-flex items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={item.keepUpright}
+                            onChange={(e) =>
+                              onUpdateItem(item.id, { keepUpright: e.target.checked })
+                            }
+                          />
+                          Keep upright
+                        </label>
+                        <label className="inline-flex items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={item.fragile}
+                            onChange={(e) => onUpdateItem(item.id, { fragile: e.target.checked })}
+                          />
+                          Fragile
+                        </label>
+                        <label className="inline-flex items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={item.compressible}
+                            onChange={(e) =>
+                              onUpdateItem(item.id, {
+                                compressible: e.target.checked,
+                                compressionRatio: e.target.checked
+                                  ? item.compressionRatio || 0.2
+                                  : 0,
+                              })
+                            }
+                          />
+                          Compressible
+                        </label>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 pt-1">
+                        {ITEM_COLORS.slice(0, 9).map((c) => (
+                          <button
+                            key={c}
+                            type="button"
+                            onClick={() => onUpdateItem(item.id, { color: c })}
+                            aria-label={`Set color ${c}`}
+                            className={`w-4 h-4 rounded-sm border transition-transform ${
+                              item.color === c
+                                ? 'border-slate-900 scale-125'
+                                : 'border-black/10 hover:scale-110'
+                            }`}
+                            style={{ backgroundColor: c }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      </section>
+    </div>
+  );
+};
+
+const MiniNum: React.FC<{
+  label: string;
+  val: number;
+  min?: number;
+  max?: number;
+  step?: number;
+  set: (v: number) => void;
+}> = ({ label, val, min = 0.5, max = 70, step = 0.5, set }) => (
+  <label className="block">
+    <span className="text-[10px] text-slate-500 block leading-tight mb-0.5">{label}</span>
+    <input
+      type="number"
+      value={val}
+      min={min}
+      max={max}
+      step={step}
+      onChange={(e) => {
+        const parsed = parseFloat(e.target.value);
+        if (Number.isFinite(parsed)) set(Math.max(min, Math.min(max, parsed)));
+      }}
+      className="w-full rounded-md border border-slate-200 bg-white px-1.5 py-1 font-mono tabular-nums text-xs focus:outline-none focus:border-[#EA580C]"
+    />
+  </label>
+);

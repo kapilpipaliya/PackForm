@@ -1,0 +1,990 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  ArcRotateCamera,
+  Color3,
+  Color4,
+  DirectionalLight,
+  DynamicTexture,
+  Engine,
+  HemisphericLight,
+  LinesMesh,
+  Mesh,
+  MeshBuilder,
+  PBRMaterial,
+  PointerDragBehavior,
+  PointerEventTypes,
+  Scene,
+  ShadowGenerator,
+  StandardMaterial,
+  Texture,
+  TransformNode,
+  Vector3,
+} from '@babylonjs/core';
+import { Box, Compass, Layers } from 'lucide-react';
+import type {
+  BagSpec,
+  CollisionReport,
+  GearItem,
+  PackingMetrics,
+  PlacedItem,
+  PocketSpec,
+  Vec3,
+} from '../types/packing';
+import { findNearestPocketId } from '../lib/binPacking';
+
+export type CameraPreset = 'iso' | 'front' | 'top' | 'side';
+
+interface BabylonViewportProps {
+  bag: BagSpec;
+  items: GearItem[];
+  placements: PlacedItem[];
+  collisions: CollisionReport;
+  metrics: PackingMetrics;
+  selectedInstanceId: string | null;
+  activePocketId: string | null;
+  onSelectInstance: (instanceId: string | null) => void;
+  onMovePlacement: (instanceId: string, newPos: Vec3, newPocketId: string) => void;
+  onDragEnd: () => void;
+  xrayMode: boolean;
+  explodeAmount: number; // 0 to 1
+  showGrid: boolean;
+  showCoG: boolean;
+  showBagPhoto: boolean;
+  dragAxisMode: 'xz' | 'y';
+  snapToGrid: boolean;
+  playbackStepLimit: number | null; // null = show all
+  cameraPresetRequest: { preset: CameraPreset; seq: number } | null;
+}
+
+function hexToColor3(hex: string, fallback = '#64748B'): Color3 {
+  try {
+    const clean = /^#([0-9a-fA-F]{6})$/.test(hex) ? hex : fallback;
+    return Color3.FromHexString(clean);
+  } catch {
+    return Color3.FromHexString(fallback);
+  }
+}
+
+function getPocketExplodeOffset(pocket: PocketSpec, bag: BagSpec, amount: number): Vector3 {
+  if (amount <= 0.001) return Vector3.Zero();
+  const dist = amount * Math.max(bag.width, bag.depth) * 0.65;
+  switch (pocket.type) {
+    case 'laptop':
+      return new Vector3(0, 0, -dist * 0.95);
+    case 'front':
+      return new Vector3(0, 0, dist * 0.95);
+    case 'top':
+      return new Vector3(0, dist * 0.55, dist * 0.85);
+    case 'side':
+      return new Vector3(pocket.offsetX >= 0 ? dist * 0.85 : -dist * 0.85, 0, 0);
+    case 'shoe':
+      return new Vector3(pocket.offsetX >= 0 ? dist * 0.85 : -dist * 0.85, 0, 0);
+    case 'mesh':
+      return new Vector3(0, dist * 0.4, dist * 0.6);
+    default:
+      return Vector3.Zero();
+  }
+}
+
+function createStudioGridTexture(scene: Scene): DynamicTexture {
+  const size = 1024;
+  const tex = new DynamicTexture('studioGridTex', size, scene, true);
+  tex.hasAlpha = true;
+  const ctx = tex.getContext() as CanvasRenderingContext2D;
+  ctx.clearRect(0, 0, size, size);
+
+  // Subtle floor base disc
+  const center = size / 2;
+  const grad = ctx.createRadialGradient(center, center, 20, center, center, size * 0.49);
+  grad.addColorStop(0, 'rgba(255,255,255,0.92)');
+  grad.addColorStop(0.7, 'rgba(241,245,249,0.72)');
+  grad.addColorStop(1, 'rgba(236,239,244,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  // Minor grid (every 5 cm on a 200cm floor = 40 cells)
+  const cells = 40;
+  const step = size / cells;
+  for (let i = 0; i <= cells; i++) {
+    const pos = i * step;
+    const isMajor = i % 2 === 0;
+    const isCenter = i === cells / 2;
+    ctx.beginPath();
+    ctx.moveTo(pos, 0);
+    ctx.lineTo(pos, size);
+    ctx.strokeStyle = isCenter
+      ? 'rgba(234, 88, 12, 0.25)'
+      : isMajor
+      ? 'rgba(100, 116, 139, 0.22)'
+      : 'rgba(148, 163, 184, 0.1)';
+    ctx.lineWidth = isCenter ? 2 : isMajor ? 1.25 : 0.75;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(0, pos);
+    ctx.lineTo(size, pos);
+    ctx.stroke();
+  }
+
+  // Soft circular edge mask fade
+  ctx.globalCompositeOperation = 'destination-in';
+  const mask = ctx.createRadialGradient(center, center, size * 0.18, center, center, size * 0.48);
+  mask.addColorStop(0, 'rgba(0,0,0,1)');
+  mask.addColorStop(0.72, 'rgba(0,0,0,0.8)');
+  mask.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = mask;
+  ctx.fillRect(0, 0, size, size);
+  ctx.globalCompositeOperation = 'source-over';
+
+  tex.update();
+  return tex;
+}
+
+function createWireBoxLines(
+  name: string,
+  w: number,
+  h: number,
+  d: number,
+  color: Color3,
+  scene: Scene,
+  alpha = 0.85
+): LinesMesh {
+  const hw = w / 2;
+  const hh = h / 2;
+  const hd = d / 2;
+  const lines = [
+    [new Vector3(-hw, -hh, -hd), new Vector3(hw, -hh, -hd)],
+    [new Vector3(hw, -hh, -hd), new Vector3(hw, -hh, hd)],
+    [new Vector3(hw, -hh, hd), new Vector3(-hw, -hh, hd)],
+    [new Vector3(-hw, -hh, hd), new Vector3(-hw, -hh, -hd)],
+    [new Vector3(-hw, hh, -hd), new Vector3(hw, hh, -hd)],
+    [new Vector3(hw, hh, -hd), new Vector3(hw, hh, hd)],
+    [new Vector3(hw, hh, hd), new Vector3(-hw, hh, hd)],
+    [new Vector3(-hw, hh, hd), new Vector3(-hw, hh, -hd)],
+    [new Vector3(-hw, -hh, -hd), new Vector3(-hw, hh, -hd)],
+    [new Vector3(hw, -hh, -hd), new Vector3(hw, hh, -hd)],
+    [new Vector3(hw, -hh, hd), new Vector3(hw, hh, hd)],
+    [new Vector3(-hw, -hh, hd), new Vector3(-hw, hh, hd)],
+  ];
+  const mesh = MeshBuilder.CreateLineSystem(name, { lines }, scene);
+  mesh.color = color;
+  mesh.alpha = alpha;
+  mesh.isPickable = false;
+  return mesh;
+}
+
+export const BabylonViewport: React.FC<BabylonViewportProps> = ({
+  bag,
+  items,
+  placements,
+  collisions,
+  metrics,
+  selectedInstanceId,
+  activePocketId,
+  onSelectInstance,
+  onMovePlacement,
+  onDragEnd,
+  xrayMode,
+  explodeAmount,
+  showGrid,
+  showCoG,
+  showBagPhoto,
+  dragAxisMode,
+  snapToGrid,
+  playbackStepLimit,
+  cameraPresetRequest,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [webglError, setWebglError] = useState<string | null>(null);
+  const [shiftHeld, setShiftHeld] = useState(false);
+
+  const sceneRef = useRef<Scene | null>(null);
+  const cameraRef = useRef<ArcRotateCamera | null>(null);
+  const shadowGenRef = useRef<ShadowGenerator | null>(null);
+  const gridMeshRef = useRef<Mesh | null>(null);
+  const bagRootRef = useRef<TransformNode | null>(null);
+  const itemsRootRef = useRef<TransformNode | null>(null);
+  const overlayRootRef = useRef<TransformNode | null>(null);
+  const cogRootRef = useRef<TransformNode | null>(null);
+
+  // Camera target lerp state
+  const camTargetAnimRef = useRef<{
+    alpha: number;
+    beta: number;
+    radius: number;
+    target: Vector3;
+  } | null>(null);
+
+  // Keep latest callbacks/flags inside refs for drag handlers
+  const callbacksRef = useRef({
+    bag,
+    onSelectInstance,
+    onMovePlacement,
+    onDragEnd,
+    snapToGrid,
+    explodeAmount,
+  });
+  callbacksRef.current = {
+    bag,
+    onSelectInstance,
+    onMovePlacement,
+    onDragEnd,
+    snapToGrid,
+    explodeAmount,
+  };
+
+  const dragBehaviorsRef = useRef<Map<string, PointerDragBehavior>>(new Map());
+  const itemMeshMapRef = useRef<Map<string, Mesh>>(new Map());
+  const draggingInstanceRef = useRef<string | null>(null);
+  const photoTexCacheRef = useRef<Map<string, Texture>>(new Map());
+
+  // Track Shift key for live vertical dragging
+  useEffect(() => {
+    const onDown = (e: KeyboardEvent) => {
+      if (e.key === 'Shift') setShiftHeld(true);
+    };
+    const onUp = (e: KeyboardEvent) => {
+      if (e.key === 'Shift') setShiftHeld(false);
+    };
+    window.addEventListener('keydown', onDown);
+    window.addEventListener('keyup', onUp);
+    return () => {
+      window.removeEventListener('keydown', onDown);
+      window.removeEventListener('keyup', onUp);
+    };
+  }, []);
+
+  // Initialize Babylon.js engine and scene once
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    let engine: Engine;
+    try {
+      engine = new Engine(canvas, true, {
+        preserveDrawingBuffer: true,
+        stencil: true,
+        antialias: true,
+      });
+    } catch {
+      setWebglError('WebGL is not available in this browser environment.');
+      return;
+    }
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      setWebglError('WebGL context was lost. Restoring graphics…');
+    };
+    const onContextRestored = () => {
+      setWebglError(null);
+    };
+    canvas.addEventListener('webglcontextlost', onContextLost);
+    canvas.addEventListener('webglcontextrestored', onContextRestored);
+
+    const scene = new Scene(engine);
+    scene.clearColor = new Color4(0.925, 0.937, 0.957, 1); // #ECEFF4 crisp light studio
+    sceneRef.current = scene;
+
+    // ArcRotateCamera framed nicely on a ~52cm tall bag resting on Y=0
+    const camera = new ArcRotateCamera(
+      'studioCamera',
+      -Math.PI / 3.2,
+      Math.PI / 2.65,
+      98,
+      new Vector3(0, 24, 0),
+      scene
+    );
+    camera.lowerRadiusLimit = 28;
+    camera.upperRadiusLimit = 230;
+    camera.lowerBetaLimit = 0.08;
+    camera.upperBetaLimit = Math.PI / 2 - 0.03;
+    camera.wheelDeltaPercentage = 0.015;
+    camera.panningSensibility = 45;
+    camera.attachControl(canvas, true);
+    cameraRef.current = camera;
+
+    // Three-point studio lighting
+    const hemiLight = new HemisphericLight('fillLight', new Vector3(0, 1, 0), scene);
+    hemiLight.intensity = 0.95;
+    hemiLight.diffuse = new Color3(0.95, 0.97, 1.0);
+    hemiLight.groundColor = new Color3(0.76, 0.79, 0.84);
+
+    const keyLight = new DirectionalLight('keyLight', new Vector3(-0.55, -0.9, -0.6), scene);
+    keyLight.position = new Vector3(65, 110, 75);
+    keyLight.intensity = 1.2;
+    keyLight.diffuse = new Color3(1.0, 0.97, 0.93);
+
+    const rimLight = new DirectionalLight('rimLight', new Vector3(0.6, -0.4, 0.8), scene);
+    rimLight.position = new Vector3(-70, 55, -80);
+    rimLight.intensity = 0.55;
+    rimLight.diffuse = new Color3(0.86, 0.92, 1.0);
+
+    const shadowGen = new ShadowGenerator(1024, keyLight);
+    shadowGen.useBlurExponentialShadowMap = true;
+    shadowGen.blurKernel = 18;
+    shadowGen.darkness = 0.3;
+    shadowGenRef.current = shadowGen;
+
+    // Studio shadow receiver plane
+    const groundShadow = MeshBuilder.CreateDisc('groundShadow', { radius: 95, tessellation: 48 }, scene);
+    groundShadow.rotation.x = Math.PI / 2;
+    groundShadow.position.y = -0.15;
+    groundShadow.receiveShadows = true;
+    groundShadow.isPickable = false;
+    const shadowMat = new StandardMaterial('groundShadowMat', scene);
+    shadowMat.diffuseColor = new Color3(0.92, 0.935, 0.955);
+    shadowMat.specularColor = Color3.Black();
+    shadowMat.alpha = 0.7;
+    groundShadow.material = shadowMat;
+
+    // Studio metric grid plane (200cm x 200cm)
+    const gridPlane = MeshBuilder.CreateGround('studioGrid', { width: 200, height: 200 }, scene);
+    gridPlane.position.y = -0.05;
+    gridPlane.receiveShadows = true;
+    gridPlane.isPickable = false;
+    const gridMat = new StandardMaterial('studioGridMat', scene);
+    gridMat.diffuseTexture = createStudioGridTexture(scene);
+    gridMat.diffuseTexture.hasAlpha = true;
+    gridMat.useAlphaFromDiffuseTexture = true;
+    gridMat.specularColor = Color3.Black();
+    gridMat.emissiveColor = new Color3(0.25, 0.25, 0.28);
+    gridPlane.material = gridMat;
+    gridMeshRef.current = gridPlane;
+
+    // Hierarchy roots
+    bagRootRef.current = new TransformNode('bagRoot', scene);
+    itemsRootRef.current = new TransformNode('itemsRoot', scene);
+    overlayRootRef.current = new TransformNode('overlayRoot', scene);
+    cogRootRef.current = new TransformNode('cogRoot', scene);
+
+    // Click empty background to deselect
+    scene.onPointerObservable.add((pointerInfo) => {
+      if (pointerInfo.type === PointerEventTypes.POINTERTAP) {
+        const pick = pointerInfo.pickInfo;
+        if (!pick?.hit || !pick.pickedMesh?.metadata?.instanceId) {
+          callbacksRef.current.onSelectInstance(null);
+        }
+      }
+      // Cancel smooth camera animation when user manually drags/zooms
+      if (
+        pointerInfo.type === PointerEventTypes.POINTERDOWN ||
+        pointerInfo.type === PointerEventTypes.POINTERWHEEL
+      ) {
+        camTargetAnimRef.current = null;
+      }
+    });
+
+    // Smooth camera preset lerping
+    scene.onBeforeRenderObservable.add(() => {
+      const anim = camTargetAnimRef.current;
+      if (anim) {
+        const k = 0.14;
+        camera.alpha += (anim.alpha - camera.alpha) * k;
+        camera.beta += (anim.beta - camera.beta) * k;
+        camera.radius += (anim.radius - camera.radius) * k;
+        camera.target = Vector3.Lerp(camera.target, anim.target, k);
+        if (
+          Math.abs(anim.alpha - camera.alpha) < 0.005 &&
+          Math.abs(anim.beta - camera.beta) < 0.005 &&
+          Math.abs(anim.radius - camera.radius) < 0.1
+        ) {
+          camera.alpha = anim.alpha;
+          camera.beta = anim.beta;
+          camera.radius = anim.radius;
+          camera.target.copyFrom(anim.target);
+          camTargetAnimRef.current = null;
+        }
+      }
+    });
+
+    engine.runRenderLoop(() => {
+      scene.render();
+    });
+
+    const resizeObserver = new ResizeObserver(() => {
+      engine.resize();
+    });
+    resizeObserver.observe(canvas);
+
+    return () => {
+      resizeObserver.disconnect();
+      canvas.removeEventListener('webglcontextlost', onContextLost);
+      canvas.removeEventListener('webglcontextrestored', onContextRestored);
+      photoTexCacheRef.current.forEach((t) => t.dispose());
+      photoTexCacheRef.current.clear();
+      scene.dispose();
+      engine.dispose();
+    };
+  }, []);
+
+  // Toggle grid visibility
+  useEffect(() => {
+    if (gridMeshRef.current) {
+      gridMeshRef.current.setEnabled(showGrid);
+    }
+  }, [showGrid]);
+
+  // Camera preset transitions
+  useEffect(() => {
+    if (!cameraPresetRequest || !cameraRef.current) return;
+    const centerY = Math.max(16, bag.height * 0.48);
+    const baseDist = Math.max(bag.width, bag.height, bag.depth) * 1.9 + explodeAmount * 36;
+    const target = new Vector3(0, centerY, 0);
+
+    switch (cameraPresetRequest.preset) {
+      case 'front':
+        camTargetAnimRef.current = { alpha: Math.PI / 2, beta: Math.PI / 2 - 0.06, radius: baseDist * 0.95, target };
+        break;
+      case 'top':
+        camTargetAnimRef.current = { alpha: Math.PI / 2, beta: 0.12, radius: baseDist * 1.05, target };
+        break;
+      case 'side':
+        camTargetAnimRef.current = { alpha: 0, beta: Math.PI / 2 - 0.08, radius: baseDist * 0.95, target };
+        break;
+      case 'iso':
+      default:
+        camTargetAnimRef.current = { alpha: -Math.PI / 3.2, beta: Math.PI / 2.65, radius: baseDist, target };
+        break;
+    }
+  }, [cameraPresetRequest, bag.height, bag.width, bag.depth, explodeAmount]);
+
+  // Rebuild bag outer shell & pocket compartments whenever bag/xray/explode/active/photo changes
+  useEffect(() => {
+    const scene = sceneRef.current;
+    const bagRoot = bagRootRef.current;
+    if (!scene || !bagRoot) return;
+
+    bagRoot.getChildren().forEach((c) => c.dispose(false, true));
+
+    // Subtle outer shell frame representing the bag silhouette
+    const shell = MeshBuilder.CreateBox(
+      'bagOuterShell',
+      { width: bag.width, height: bag.height, depth: bag.depth },
+      scene
+    );
+    shell.position = new Vector3(0, bag.height / 2, 0);
+    shell.isPickable = false;
+    shell.parent = bagRoot;
+
+    const shellMat = new PBRMaterial('bagShellMat', scene);
+    shellMat.albedoColor = hexToColor3(bag.shellColor, '#374151');
+    shellMat.roughness = 0.85;
+    shellMat.metallic = 0.05;
+    shellMat.alpha = xrayMode ? 0.05 : 0.14;
+    shellMat.backFaceCulling = false;
+    shell.material = shellMat;
+
+    const shellWire = createWireBoxLines(
+      'bagOuterWire',
+      bag.width,
+      bag.height,
+      bag.depth,
+      hexToColor3(bag.shellColor, '#334155'),
+      scene,
+      xrayMode ? 0.25 : 0.45
+    );
+    shellWire.position = new Vector3(0, bag.height / 2, 0);
+    shellWire.parent = bagRoot;
+
+    // Optional uploaded bag photo decal on the front face
+    if (bag.photoUrl && showBagPhoto) {
+      let tex = photoTexCacheRef.current.get(bag.photoUrl);
+      if (!tex) {
+        tex = new Texture(bag.photoUrl, scene);
+        photoTexCacheRef.current.set(bag.photoUrl, tex);
+      }
+      const photoPlane = MeshBuilder.CreatePlane(
+        'bagPhotoFront',
+        { width: bag.width * 0.94, height: bag.height * 0.94 },
+        scene
+      );
+      photoPlane.position = new Vector3(0, bag.height / 2, bag.depth / 2 + 0.15);
+      photoPlane.isPickable = false;
+      photoPlane.parent = bagRoot;
+      const pMat = new StandardMaterial('bagPhotoMat', scene);
+      pMat.diffuseTexture = tex;
+      pMat.specularColor = Color3.Black();
+      pMat.alpha = xrayMode ? 0.18 : 0.32;
+      pMat.backFaceCulling = false;
+      photoPlane.material = pMat;
+    }
+
+    // Carry handle silhouette at top (or shoulder strap indicator on back)
+    const handleBar = MeshBuilder.CreateTorus(
+      'bagHandle',
+      { diameter: Math.min(14, bag.width * 0.42), thickness: 1.1, tessellation: 24 },
+      scene
+    );
+    handleBar.position = new Vector3(0, bag.height + 0.4, -bag.depth * 0.12);
+    handleBar.scaling = new Vector3(1, 0.55, 0.5);
+    handleBar.isPickable = false;
+    handleBar.parent = bagRoot;
+    const handleMat = new PBRMaterial('bagHandleMat', scene);
+    handleMat.albedoColor = hexToColor3(bag.accentColor || '#EA580C');
+    handleMat.roughness = 0.6;
+    handleMat.alpha = xrayMode ? 0.35 : 0.8;
+    handleBar.material = handleMat;
+
+    // Back panel subtle accent plate so user always knows orientation (back = -Z, front = +Z)
+    const backPanel = MeshBuilder.CreateBox(
+      'bagBackPanel',
+      { width: bag.width * 0.92, height: bag.height * 0.9, depth: 0.45 },
+      scene
+    );
+    backPanel.position = new Vector3(0, bag.height * 0.5, -bag.depth / 2 - 0.25);
+    backPanel.isPickable = false;
+    backPanel.parent = bagRoot;
+    const bpMat = new PBRMaterial('backPanelMat', scene);
+    bpMat.albedoColor = new Color3(0.24, 0.27, 0.33);
+    bpMat.roughness = 0.92;
+    bpMat.alpha = xrayMode ? 0.08 : 0.26;
+    backPanel.material = bpMat;
+
+    // Build each pocket cavity
+    for (const pocket of bag.pockets) {
+      const exp = getPocketExplodeOffset(pocket, bag, explodeAmount);
+      const isFocused = activePocketId === pocket.id;
+      const hasViolation = collisions.boundaries.some((b) => b.pocketId === pocket.id);
+      const baseColor = hasViolation
+        ? new Color3(0.86, 0.15, 0.15)
+        : hexToColor3(pocket.color, '#3B82F6');
+
+      const pCenter = new Vector3(
+        pocket.offsetX + exp.x,
+        pocket.offsetY + pocket.height / 2 + exp.y,
+        pocket.offsetZ + exp.z
+      );
+
+      const cavity = MeshBuilder.CreateBox(
+        `pocket_${pocket.id}`,
+        { width: pocket.width, height: pocket.height, depth: pocket.depth },
+        scene
+      );
+      cavity.position = pCenter;
+      cavity.isPickable = false;
+      cavity.parent = bagRoot;
+
+      const cMat = new StandardMaterial(`pocketMat_${pocket.id}`, scene);
+      cMat.diffuseColor = baseColor;
+      cMat.emissiveColor = baseColor.scale(isFocused ? 0.3 : 0.08);
+      cMat.specularColor = Color3.Black();
+      cMat.alpha = hasViolation ? 0.14 : isFocused ? 0.16 : xrayMode ? 0.05 : 0.08;
+      cMat.backFaceCulling = false;
+      cavity.material = cMat;
+
+      const wire = createWireBoxLines(
+        `pocketWire_${pocket.id}`,
+        pocket.width,
+        pocket.height,
+        pocket.depth,
+        baseColor,
+        scene,
+        hasViolation ? 0.95 : isFocused ? 0.9 : 0.55
+      );
+      wire.position = pCenter;
+      wire.parent = bagRoot;
+
+      // Subtle floor tint plate inside pocket so resting items read grounded
+      const floorPlate = MeshBuilder.CreateBox(
+        `pocketFloor_${pocket.id}`,
+        { width: pocket.width, height: 0.12, depth: pocket.depth },
+        scene
+      );
+      floorPlate.position = new Vector3(
+        pocket.offsetX + exp.x,
+        pocket.offsetY + exp.y + 0.06,
+        pocket.offsetZ + exp.z
+      );
+      floorPlate.isPickable = false;
+      floorPlate.parent = bagRoot;
+      const fMat = new StandardMaterial(`pocketFloorMat_${pocket.id}`, scene);
+      fMat.diffuseColor = baseColor;
+      fMat.alpha = isFocused ? 0.25 : 0.12;
+      fMat.specularColor = Color3.Black();
+      floorPlate.material = fMat;
+    }
+  }, [bag, xrayMode, explodeAmount, activePocketId, showBagPhoto, collisions.boundaries]);
+
+  // Rebuild or update item meshes
+  useEffect(() => {
+    const scene = sceneRef.current;
+    const itemsRoot = itemsRootRef.current;
+    const shadowGen = shadowGenRef.current;
+    if (!scene || !itemsRoot) return;
+
+    const itemById = new Map(items.map((it) => [it.id, it]));
+    const pocketById = new Map(bag.pockets.map((p) => [p.id, p]));
+    const activeDragId = draggingInstanceRef.current;
+
+    // Track current valid instanceIds
+    const visiblePlacements = placements.filter((pl) =>
+      playbackStepLimit === null ? true : pl.packOrder <= playbackStepLimit
+    );
+    const visibleIds = new Set(visiblePlacements.map((p) => p.instanceId));
+
+    // Remove meshes no longer visible
+    for (const [instId, mesh] of itemMeshMapRef.current.entries()) {
+      if (!visibleIds.has(instId)) {
+        const bh = dragBehaviorsRef.current.get(instId);
+        if (bh) {
+          mesh.removeBehavior(bh);
+          dragBehaviorsRef.current.delete(instId);
+        }
+        mesh.dispose(false, true);
+        itemMeshMapRef.current.delete(instId);
+      }
+    }
+
+    const useVerticalDrag = dragAxisMode === 'y' || shiftHeld;
+
+    for (const pl of visiblePlacements) {
+      const item = itemById.get(pl.itemId);
+      if (!item) continue;
+      const pocket = pocketById.get(pl.pocketId);
+      const exp = pocket ? getPocketExplodeOffset(pocket, bag, explodeAmount) : Vector3.Zero();
+
+      const isSelected = selectedInstanceId === pl.instanceId;
+      const isColliding = collisions.collidingIds.has(pl.instanceId);
+      const isOutOfBounds = collisions.boundaryIds.has(pl.instanceId);
+
+      // Recreate mesh cleanly if shape or dimensions changed
+      const existing = itemMeshMapRef.current.get(pl.instanceId);
+      const sizeKey = `${item.shape}_${pl.size.x}_${pl.size.y}_${pl.size.z}_${item.photoUrl ?? ''}`;
+
+      let mesh: Mesh;
+      if (existing && existing.metadata?.sizeKey === sizeKey) {
+        mesh = existing;
+      } else {
+        if (existing) {
+          const oldBh = dragBehaviorsRef.current.get(pl.instanceId);
+          if (oldBh) {
+            existing.removeBehavior(oldBh);
+            dragBehaviorsRef.current.delete(pl.instanceId);
+          }
+          existing.dispose(false, true);
+        }
+
+        // Exact bounding-box-matched geometry
+        if (item.shape === 'cylinder') {
+          const diam = Math.min(pl.size.x, pl.size.z);
+          mesh = MeshBuilder.CreateCylinder(
+            `item_${pl.instanceId}`,
+            { diameter: diam, height: pl.size.y, tessellation: 24 },
+            scene
+          );
+          if (Math.abs(pl.size.x - pl.size.z) > 0.2) {
+            mesh.scaling.x = pl.size.x / Math.max(0.1, diam);
+            mesh.scaling.z = pl.size.z / Math.max(0.1, diam);
+          }
+        } else if (item.shape === 'capsule') {
+          const maxAxis = Math.max(pl.size.x, pl.size.y, pl.size.z);
+          const isXLong = pl.size.x >= pl.size.y && pl.size.x >= pl.size.z;
+          const isZLong = !isXLong && pl.size.z >= pl.size.y;
+          const r = isXLong
+            ? Math.min(pl.size.y, pl.size.z) / 2
+            : isZLong
+            ? Math.min(pl.size.x, pl.size.y) / 2
+            : Math.min(pl.size.x, pl.size.z) / 2;
+          mesh = MeshBuilder.CreateCapsule(
+            `item_${pl.instanceId}`,
+            {
+              radius: Math.max(0.6, r),
+              height: Math.max(r * 2 + 0.2, maxAxis),
+              tessellation: 18,
+              subdivisions: 4,
+            },
+            scene
+          );
+          if (isXLong) {
+            mesh.rotation.z = Math.PI / 2;
+            mesh.bakeCurrentTransformIntoVertices();
+          } else if (isZLong) {
+            mesh.rotation.x = Math.PI / 2;
+            mesh.bakeCurrentTransformIntoVertices();
+          }
+        } else {
+          // Box or Flat
+          mesh = MeshBuilder.CreateBox(
+            `item_${pl.instanceId}`,
+            { width: pl.size.x, height: pl.size.y, depth: pl.size.z },
+            scene
+          );
+        }
+
+        mesh.parent = itemsRoot;
+        mesh.metadata = { instanceId: pl.instanceId, itemId: pl.itemId, sizeKey };
+
+        if (shadowGen) {
+          shadowGen.addShadowCaster(mesh);
+        }
+
+        // Attach PointerDragBehavior
+        const dragBehavior = new PointerDragBehavior({
+          dragPlaneNormal: useVerticalDrag ? new Vector3(0, 0, 1) : new Vector3(0, 1, 0),
+        });
+        dragBehavior.useObjectOrientationForDragging = false;
+        dragBehavior.updateDragPlane = true;
+        dragBehavior.moveAttached = true;
+
+        dragBehavior.onDragStartObservable.add(() => {
+          draggingInstanceRef.current = pl.instanceId;
+          callbacksRef.current.onSelectInstance(pl.instanceId);
+          cameraRef.current?.detachControl();
+        });
+
+        dragBehavior.onDragObservable.add(() => {
+          const curBag = callbacksRef.current.bag;
+          const snap = callbacksRef.current.snapToGrid;
+          const expAmt = callbacksRef.current.explodeAmount;
+          const meshPos = mesh.position;
+
+          // Subtract current explode offset to obtain true bag-space coordinates
+          const curPocket = curBag.pockets.find((p) => p.id === mesh.metadata?.pocketId);
+          const curExp = curPocket ? getPocketExplodeOffset(curPocket, curBag, expAmt) : Vector3.Zero();
+          let bx = meshPos.x - curExp.x;
+          let by = meshPos.y - curExp.y;
+          let bz = meshPos.z - curExp.z;
+
+          if (snap) {
+            bx = Math.round(bx * 2) / 2;
+            by = Math.round(by * 2) / 2;
+            bz = Math.round(bz * 2) / 2;
+          }
+
+          // Keep item floor >= 0
+          const halfY = (mesh.metadata?.halfY as number) || 1;
+          if (by < halfY) by = halfY;
+
+          const newPocketId =
+            expAmt > 0.05
+              ? (mesh.metadata?.pocketId as string) || curBag.pockets[0]?.id || 'main'
+              : findNearestPocketId({ x: bx, y: by, z: bz }, curBag);
+
+          callbacksRef.current.onMovePlacement(
+            pl.instanceId,
+            {
+              x: Math.round(bx * 100) / 100,
+              y: Math.round(by * 100) / 100,
+              z: Math.round(bz * 100) / 100,
+            },
+            newPocketId
+          );
+        });
+
+        dragBehavior.onDragEndObservable.add(() => {
+          draggingInstanceRef.current = null;
+          const canvas = scene.getEngine().getRenderingCanvas();
+          if (canvas && cameraRef.current) {
+            cameraRef.current.attachControl(canvas, true);
+          }
+          callbacksRef.current.onDragEnd();
+        });
+
+        mesh.addBehavior(dragBehavior);
+        dragBehaviorsRef.current.set(pl.instanceId, dragBehavior);
+        itemMeshMapRef.current.set(pl.instanceId, mesh);
+      }
+
+      // Sync latest drag metadata
+      mesh.metadata.pocketId = pl.pocketId;
+      mesh.metadata.halfY = pl.size.y / 2;
+
+      // Update drag plane dynamically if Shift or axis mode toggled
+      const bh = dragBehaviorsRef.current.get(pl.instanceId);
+      if (bh && activeDragId !== pl.instanceId) {
+        if (useVerticalDrag) {
+          const camDir = cameraRef.current?.getForwardRay().direction ?? new Vector3(0, 0, 1);
+          const normal = new Vector3(camDir.x, 0, camDir.z);
+          if (normal.lengthSquared() < 0.001) normal.set(0, 0, 1);
+          normal.normalize();
+          bh.options = { dragPlaneNormal: normal };
+        } else {
+          bh.options = { dragPlaneNormal: new Vector3(0, 1, 0) };
+        }
+      }
+
+      // Only overwrite mesh position from React state when not actively dragging that mesh
+      if (activeDragId !== pl.instanceId) {
+        mesh.position.set(pl.position.x + exp.x, pl.position.y + exp.y, pl.position.z + exp.z);
+      }
+
+      // Apply calibrated PBR material (with optional uploaded item photo!)
+      let mat = mesh.material as PBRMaterial | null;
+      if (!mat) {
+        mat = new PBRMaterial(`itemMat_${pl.instanceId}`, scene);
+        mesh.material = mat;
+      }
+
+      const baseColor = hexToColor3(item.color, '#475569');
+      mat.albedoColor = baseColor;
+      mat.roughness =
+        item.category === 'electronics' || item.category === 'liquids'
+          ? 0.34
+          : item.category === 'camera'
+          ? 0.48
+          : 0.78;
+      mat.metallic = item.category === 'electronics' ? 0.32 : item.shape === 'cylinder' ? 0.25 : 0.02;
+
+      if (item.photoUrl) {
+        let tex = photoTexCacheRef.current.get(item.photoUrl);
+        if (!tex) {
+          tex = new Texture(item.photoUrl, scene);
+          photoTexCacheRef.current.set(item.photoUrl, tex);
+        }
+        mat.albedoTexture = tex;
+        mat.albedoColor = Color3.White();
+      } else {
+        mat.albedoTexture = null;
+      }
+
+      if (isColliding || isOutOfBounds) {
+        mat.emissiveColor = new Color3(0.75, 0.08, 0.08);
+        mat.alpha = 0.88;
+      } else if (isSelected) {
+        mat.emissiveColor = new Color3(0.28, 0.11, 0.02);
+        mat.alpha = 0.98;
+      } else {
+        mat.emissiveColor = Color3.Black();
+        mat.alpha = 0.96;
+      }
+
+      // Crisp selection / collision / lock wireframe child overlay
+      mesh.getChildMeshes(true).forEach((child) => child.dispose());
+      if (isColliding || isOutOfBounds || isSelected || pl.locked) {
+        const wireColor = isColliding
+          ? new Color3(0.92, 0.12, 0.12)
+          : isOutOfBounds
+          ? new Color3(0.95, 0.38, 0.05)
+          : isSelected
+          ? new Color3(0.92, 0.35, 0.05)
+          : new Color3(0.2, 0.25, 0.33);
+        const wBox = createWireBoxLines(
+          `wire_${pl.instanceId}`,
+          pl.size.x + 0.45,
+          pl.size.y + 0.45,
+          pl.size.z + 0.45,
+          wireColor,
+          scene,
+          isSelected || isColliding ? 0.98 : 0.65
+        );
+        wBox.parent = mesh;
+      }
+    }
+  }, [
+    bag,
+    items,
+    placements,
+    collisions,
+    selectedInstanceId,
+    explodeAmount,
+    dragAxisMode,
+    shiftHeld,
+    playbackStepLimit,
+  ]);
+
+  // Rebuild collision link lines overlay
+  useEffect(() => {
+    const scene = sceneRef.current;
+    const overlayRoot = overlayRootRef.current;
+    if (!scene || !overlayRoot) return;
+    overlayRoot.getChildren().forEach((c) => c.dispose(false, true));
+
+    const placementMap = new Map(placements.map((p) => [p.instanceId, p]));
+    const pocketMap = new Map(bag.pockets.map((p) => [p.id, p]));
+
+    for (const pair of collisions.pairs) {
+      const a = placementMap.get(pair.aId);
+      const b = placementMap.get(pair.bId);
+      if (!a || !b) continue;
+      if (
+        playbackStepLimit !== null &&
+        (a.packOrder > playbackStepLimit || b.packOrder > playbackStepLimit)
+      ) {
+        continue;
+      }
+      const ea = pocketMap.get(a.pocketId)
+        ? getPocketExplodeOffset(pocketMap.get(a.pocketId)!, bag, explodeAmount)
+        : Vector3.Zero();
+      const eb = pocketMap.get(b.pocketId)
+        ? getPocketExplodeOffset(pocketMap.get(b.pocketId)!, bag, explodeAmount)
+        : Vector3.Zero();
+
+      const pA = new Vector3(a.position.x + ea.x, a.position.y + ea.y, a.position.z + ea.z);
+      const pB = new Vector3(b.position.x + eb.x, b.position.y + eb.y, b.position.z + eb.z);
+      const link = MeshBuilder.CreateLines(`colLink_${pair.id}`, { points: [pA, pB] }, scene);
+      link.color = new Color3(0.92, 0.1, 0.1);
+      link.isPickable = false;
+      link.parent = overlayRoot;
+    }
+  }, [collisions.pairs, placements, bag, explodeAmount, playbackStepLimit]);
+
+  // Center of Gravity plumb marker
+  useEffect(() => {
+    const scene = sceneRef.current;
+    const cogRoot = cogRootRef.current;
+    if (!scene || !cogRoot) return;
+    cogRoot.getChildren().forEach((c) => c.dispose(false, true));
+    if (!showCoG || placements.length === 0) return;
+
+    const { x, y, z } = metrics.cogCm;
+    const sphere = MeshBuilder.CreateSphere('cogSphere', { diameter: 3.2, segments: 18 }, scene);
+    sphere.position = new Vector3(x, y, z);
+    sphere.isPickable = false;
+    sphere.parent = cogRoot;
+    const sMat = new StandardMaterial('cogSphereMat', scene);
+    sMat.diffuseColor = new Color3(0.92, 0.35, 0.05);
+    sMat.emissiveColor = new Color3(0.75, 0.25, 0.02);
+    sMat.disableDepthWrite = false;
+    sphere.material = sMat;
+
+    const plumb = MeshBuilder.CreateLines(
+      'cogPlumb',
+      { points: [new Vector3(x, y, z), new Vector3(x, 0.15, z)] },
+      scene
+    );
+    plumb.color = new Color3(0.92, 0.35, 0.05);
+    plumb.isPickable = false;
+    plumb.parent = cogRoot;
+
+    const ring = MeshBuilder.CreateTorus(
+      'cogRing',
+      { diameter: 6, thickness: 0.45, tessellation: 28 },
+      scene
+    );
+    ring.position = new Vector3(x, 0.2, z);
+    ring.isPickable = false;
+    ring.parent = cogRoot;
+    ring.material = sMat;
+  }, [showCoG, metrics.cogCm, placements.length]);
+
+  if (webglError) {
+    return (
+      <div className="w-full h-full flex flex-col items-center justify-center bg-[#ECEFF4] p-8 text-center">
+        <div className="max-w-md bg-white border border-slate-200 rounded-xl p-6 shadow-sm">
+          <div className="w-10 h-10 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center mx-auto mb-3">
+            <Box className="w-5 h-5" />
+          </div>
+          <h3 className="text-base font-semibold text-slate-900 mb-1">3D Viewport Unavailable</h3>
+          <p className="text-sm text-slate-600 mb-4">{webglError}</p>
+          <div className="text-xs text-slate-500 flex items-center justify-center gap-3">
+            <span className="inline-flex items-center gap-1">
+              <Layers className="w-3.5 h-3.5" /> {placements.length} items packed
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="inline-flex items-center gap-1">
+              <Compass className="w-3.5 h-3.5" /> {metrics.utilizationPct}% utilized
+            </span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="w-full h-full block outline-none touch-none"
+      aria-label="Interactive 3D bag packing viewport rendered with Babylon.js"
+    />
+  );
+};

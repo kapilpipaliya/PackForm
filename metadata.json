@@ -1,0 +1,6 @@
+{
+  "name": "PackForm",
+  "description": "3D bag packing studio using Babylon.js, multi-pocket 3D bin packing algorithms, interactive drag-and-drop with collision detection, and photo-based dimension analysis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

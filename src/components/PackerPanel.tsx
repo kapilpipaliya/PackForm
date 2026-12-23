@@ -1,0 +1,346 @@
+import React from 'react';
+import {
+  AlertTriangle,
+  ArrowDownToLine,
+  CheckCircle2,
+  Pause,
+  Play,
+  RotateCcw,
+} from 'lucide-react';
+import type {
+  BagSpec,
+  CollisionReport,
+  PackingMetrics,
+  PackingStrategy,
+} from '../types/packing';
+
+interface PackerPanelProps {
+  bag: BagSpec;
+  strategy: PackingStrategy;
+  applyCompression: boolean;
+  snapToGrid: boolean;
+  metrics: PackingMetrics;
+  collisions: CollisionReport;
+  totalPlaced: number;
+  playbackStepLimit: number | null;
+  isPlayingSequence: boolean;
+  onChangeStrategy: (s: PackingStrategy) => void;
+  onToggleCompression: (v: boolean) => void;
+  onToggleSnapToGrid: (v: boolean) => void;
+  onRunAutoPack: () => void;
+  onDropAllGravity: () => void;
+  onSetPlaybackStep: (step: number | null) => void;
+  onTogglePlaySequence: () => void;
+  onFocusPocket: (pocketId: string | null) => void;
+}
+
+const STRATEGIES: Array<{ id: PackingStrategy; label: string; desc: string }> = [
+  {
+    id: 'volume',
+    label: 'Volume Optimal',
+    desc: 'Extreme-Point Best-Fit packing with tight wall contact and 6-axis rotation.',
+  },
+  {
+    id: 'weight',
+    label: 'Weight Balanced',
+    desc: 'Places dense items lowest and closest to the back panel for ergonomic carry.',
+  },
+  {
+    id: 'access',
+    label: 'Quick Access',
+    desc: 'Routes essentials, documents, and fragile gear to outer and upper layers.',
+  },
+];
+
+export const PackerPanel: React.FC<PackerPanelProps> = ({
+  bag,
+  strategy,
+  applyCompression,
+  snapToGrid,
+  metrics,
+  collisions,
+  totalPlaced,
+  playbackStepLimit,
+  isPlayingSequence,
+  onChangeStrategy,
+  onToggleCompression,
+  onToggleSnapToGrid,
+  onRunAutoPack,
+  onDropAllGravity,
+  onSetPlaybackStep,
+  onTogglePlaySequence,
+  onFocusPocket,
+}) => {
+  const maxStep = Math.max(1, totalPlaced);
+  const currentStep = playbackStepLimit === null ? maxStep : playbackStepLimit;
+
+  // CoG dot inside SVG box (top-down X/Z)
+  const cogTopX = 50 + metrics.cogNormalized.x * 36;
+  const cogTopY = 50 + metrics.cogNormalized.z * 36;
+  const overweight = metrics.totalWeightG > bag.maxWeightG;
+
+  return (
+    <div className="space-y-6">
+      {/* Algorithm strategy */}
+      <section className="space-y-2.5">
+        <div className="flex items-baseline justify-between">
+          <h2 className="text-[13px] font-semibold text-slate-900">3D bin packing strategy</h2>
+          <span className="font-mono tabular-nums text-[11px] text-slate-400">
+            {metrics.runtimeMs.toFixed(1)} ms
+          </span>
+        </div>
+
+        <div className="space-y-1.5">
+          {STRATEGIES.map((s) => {
+            const active = strategy === s.id;
+            return (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => onChangeStrategy(s.id)}
+                className={`w-full text-left rounded-lg border px-3 py-2 transition-colors ${
+                  active
+                    ? 'border-[#EA580C] bg-[#EA580C]/5'
+                    : 'border-slate-200 bg-white hover:border-slate-300'
+                }`}
+              >
+                <div className="text-xs font-semibold text-slate-900">{s.label}</div>
+                <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">{s.desc}</p>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="space-y-2 pt-1">
+          <label className="flex items-center justify-between gap-2 text-xs text-slate-700">
+            <span>Compress soft apparel & pouches</span>
+            <input
+              type="checkbox"
+              checked={applyCompression}
+              onChange={(e) => onToggleCompression(e.target.checked)}
+              className="accent-[#EA580C]"
+            />
+          </label>
+          <label className="flex items-center justify-between gap-2 text-xs text-slate-700">
+            <span>Snap drag to 0.5 cm grid</span>
+            <input
+              type="checkbox"
+              checked={snapToGrid}
+              onChange={(e) => onToggleSnapToGrid(e.target.checked)}
+              className="accent-[#EA580C]"
+            />
+          </label>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 pt-1">
+          <button
+            type="button"
+            onClick={onRunAutoPack}
+            className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-[#EA580C] text-white text-xs font-semibold hover:bg-[#C2410C] transition-colors whitespace-nowrap"
+          >
+            <RotateCcw className="w-3.5 h-3.5" /> Re-pack all
+          </button>
+          <button
+            type="button"
+            onClick={onDropAllGravity}
+            className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border border-slate-200 bg-white text-slate-800 text-xs font-medium hover:bg-slate-50 transition-colors whitespace-nowrap"
+          >
+            <ArrowDownToLine className="w-3.5 h-3.5" /> Settle gravity
+          </button>
+        </div>
+      </section>
+
+      {/* Packing sequence playback */}
+      <section className="space-y-2.5 pt-4 border-t border-slate-200">
+        <div className="flex items-baseline justify-between">
+          <h3 className="text-[13px] font-semibold text-slate-900">Step-by-step playback</h3>
+          <span className="font-mono tabular-nums text-[11px] text-slate-500">
+            {currentStep} / {maxStep}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onTogglePlaySequence}
+            className="w-8 h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center hover:bg-slate-800 transition-colors shrink-0"
+            aria-label={isPlayingSequence ? 'Pause packing sequence' : 'Play packing sequence'}
+          >
+            {isPlayingSequence ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 ml-0.5" />}
+          </button>
+          <input
+            type="range"
+            min={0}
+            max={maxStep}
+            value={currentStep}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              onSetPlaybackStep(v >= maxStep ? null : v);
+            }}
+            aria-label="Packing step slider"
+            className="cad-slider flex-1"
+          />
+          {playbackStepLimit !== null && (
+            <button
+              type="button"
+              onClick={() => onSetPlaybackStep(null)}
+              className="text-[11px] font-medium text-[#EA580C] hover:text-[#C2410C] whitespace-nowrap"
+            >
+              All
+            </button>
+          )}
+        </div>
+      </section>
+
+      {/* Key metrics */}
+      <section className="pt-4 border-t border-slate-200 space-y-3">
+        <h3 className="text-[13px] font-semibold text-slate-900">Spatial efficiency</h3>
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <div className="text-[11px] text-slate-500">Volume used</div>
+            <div className="font-mono tabular-nums text-lg font-semibold text-slate-900 mt-0.5">
+              {metrics.utilizationPct}%
+            </div>
+            <div className="font-mono tabular-nums text-[10px] text-slate-400">
+              {metrics.packedVolumeLiters.toFixed(1)} / {metrics.totalCapacityLiters.toFixed(1)} L
+            </div>
+          </div>
+          <div>
+            <div className="text-[11px] text-slate-500">Total weight</div>
+            <div
+              className={`font-mono tabular-nums text-lg font-semibold mt-0.5 ${
+                overweight ? 'text-red-600' : 'text-slate-900'
+              }`}
+            >
+              {(metrics.totalWeightG / 1000).toFixed(2)} kg
+            </div>
+            <div className="font-mono tabular-nums text-[10px] text-slate-400">
+              max {(bag.maxWeightG / 1000).toFixed(1)} kg
+            </div>
+          </div>
+        </div>
+
+        {/* Center of Gravity diagram */}
+        <div className="flex items-center gap-3 pt-1">
+          <svg
+            viewBox="0 0 100 100"
+            className="w-20 h-20 rounded-lg border border-slate-200 bg-slate-50 shrink-0"
+            aria-label="Top-down center of gravity balance chart"
+          >
+            <line x1="50" y1="8" x2="50" y2="92" stroke="#CBD5E1" strokeDasharray="3 3" />
+            <line x1="8" y1="50" x2="92" y2="50" stroke="#CBD5E1" strokeDasharray="3 3" />
+            <rect
+              x="16"
+              y="18"
+              width="68"
+              height="64"
+              rx="4"
+              fill="none"
+              stroke="#94A3B8"
+              strokeWidth="1.2"
+            />
+            <text x="50" y="13" textAnchor="middle" fontSize="8" fill="#64748B">
+              Back
+            </text>
+            <text x="50" y="95" textAnchor="middle" fontSize="8" fill="#64748B">
+              Front
+            </text>
+            <circle cx="50" cy="43" r="5" fill="#10B981" fillOpacity="0.16" stroke="#10B981" strokeWidth="1" />
+            <circle cx={cogTopX} cy={cogTopY} r="4.5" fill="#EA580C" stroke="#FFFFFF" strokeWidth="1.5" />
+          </svg>
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="text-xs font-semibold text-slate-900">
+              Balance {metrics.balanceScorePct}%
+            </div>
+            <div className="font-mono tabular-nums text-[11px] text-slate-500">
+              X {metrics.cogCm.x >= 0 ? '+' : ''}
+              {metrics.cogCm.x.toFixed(1)} · Y {metrics.cogCm.y.toFixed(1)} · Z{' '}
+              {metrics.cogCm.z >= 0 ? '+' : ''}
+              {metrics.cogCm.z.toFixed(1)} cm
+            </div>
+            <p className="text-[11px] text-slate-500 leading-snug">
+              Optimal carry sits near center-back and lower half.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Per-pocket utilization */}
+      <section className="space-y-2.5 pt-4 border-t border-slate-200">
+        <h3 className="text-[13px] font-semibold text-slate-900">Compartment load</h3>
+        <div className="space-y-2.5">
+          {metrics.pocketMetrics.map((pm) => (
+            <div
+              key={pm.pocketId}
+              className="space-y-1"
+              onMouseEnter={() => onFocusPocket(pm.pocketId)}
+              onMouseLeave={() => onFocusPocket(null)}
+            >
+              <div className="flex items-baseline justify-between gap-2 text-xs">
+                <span className="font-medium text-slate-800 truncate">{pm.name}</span>
+                <span className="font-mono tabular-nums text-[11px] text-slate-500 shrink-0">
+                  {pm.utilizationPct}% · {(pm.weightG / 1000).toFixed(2)} kg
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                <div
+                  className="h-full rounded-full transition-all duration-200"
+                  style={{
+                    width: `${pm.utilizationPct}%`,
+                    backgroundColor: pm.color,
+                  }}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Collision status */}
+      <section className="pt-4 border-t border-slate-200 space-y-2">
+        <h3 className="text-[13px] font-semibold text-slate-900">Collision check</h3>
+        {collisions.totalIssues === 0 ? (
+          <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>Zero overlaps and all items fit within pockets.</span>
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            {collisions.pairs.map((pair) => (
+              <div
+                key={pair.id}
+                className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-2.5 py-2 text-xs text-red-800"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                <div className="min-w-0">
+                  <div className="font-medium leading-snug">
+                    {pair.aName} overlaps {pair.bName}
+                  </div>
+                  <div className="font-mono tabular-nums text-[10px] text-red-600 mt-0.5">
+                    {pair.overlapX}×{pair.overlapY}×{pair.overlapZ} cm overlap
+                  </div>
+                </div>
+              </div>
+            ))}
+            {collisions.boundaries.map((b) => (
+              <div
+                key={b.instanceId}
+                className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-xs text-amber-900"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                <div className="min-w-0">
+                  <div className="font-medium leading-snug">
+                    {b.itemName} outside {b.pocketName}
+                  </div>
+                  <div className="font-mono tabular-nums text-[10px] text-amber-700 mt-0.5">
+                    +{b.maxOverflowCm} cm ({b.axes.join(', ')})
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};

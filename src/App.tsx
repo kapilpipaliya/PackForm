@@ -1,0 +1,864 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowDownToLine,
+  Crosshair,
+  Grid,
+  Layers,
+  Lock,
+  MoveVertical,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Redo2,
+  RotateCw,
+  Scan,
+  Undo2,
+  Unlock,
+} from 'lucide-react';
+import { BAG_PRESETS, DEFAULT_GEAR_ITEMS } from './data/presets';
+import {
+  computeMetrics,
+  detectCollisions,
+  dropItemToSurface,
+  rotatePlacement90,
+  run3DBinPacking,
+} from './lib/binPacking';
+import type {
+  BagSpec,
+  GearItem,
+  PackingSnapshot,
+  PackingStrategy,
+  PlacedItem,
+  Vec3,
+} from './types/packing';
+import { BabylonViewport, type CameraPreset } from './components/BabylonViewport';
+import { BagPocketPanel } from './components/BagPocketPanel';
+import { ItemsPanel } from './components/ItemsPanel';
+import { PackerPanel } from './components/PackerPanel';
+import { ManifestPanel } from './components/ManifestPanel';
+
+type InspectorTab = 'bag' | 'items' | 'packer' | 'manifest';
+
+const STORAGE_KEY = 'packform_studio_v1';
+
+interface SavedState {
+  bag: BagSpec;
+  items: GearItem[];
+  placements: PlacedItem[];
+  strategy: PackingStrategy;
+  applyCompression: boolean;
+  snapshots: PackingSnapshot[];
+}
+
+function loadInitialState(): SavedState {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SavedState>;
+      if (parsed.bag && Array.isArray(parsed.items) && parsed.bag.pockets?.length) {
+        const res =
+          Array.isArray(parsed.placements) && parsed.placements.length > 0
+            ? parsed.placements
+            : run3DBinPacking(parsed.bag, parsed.items, {
+                strategy: parsed.strategy ?? 'volume',
+                applyCompression: Boolean(parsed.applyCompression ?? true),
+              }).placements;
+        return {
+          bag: parsed.bag,
+          items: parsed.items,
+          placements: res,
+          strategy: parsed.strategy ?? 'volume',
+          applyCompression: parsed.applyCompression ?? true,
+          snapshots: Array.isArray(parsed.snapshots) ? parsed.snapshots : [],
+        };
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  const initialBag = BAG_PRESETS[0];
+  const initialItems = DEFAULT_GEAR_ITEMS;
+  const packed = run3DBinPacking(initialBag, initialItems, {
+    strategy: 'volume',
+    applyCompression: true,
+  });
+  return {
+    bag: initialBag,
+    items: initialItems,
+    placements: packed.placements,
+    strategy: 'volume',
+    applyCompression: true,
+    snapshots: [],
+  };
+}
+
+export default function App() {
+  const initial = useMemo(() => loadInitialState(), []);
+
+  const [tab, setTab] = useState<InspectorTab>('items');
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+
+  const [bag, setBag] = useState<BagSpec>(initial.bag);
+  const [items, setItems] = useState<GearItem[]>(initial.items);
+  const [placements, setPlacements] = useState<PlacedItem[]>(initial.placements);
+  const [unpackedInstanceIds, setUnpackedInstanceIds] = useState<string[]>([]);
+  const [lastRuntimeMs, setLastRuntimeMs] = useState(0);
+
+  const [strategy, setStrategy] = useState<PackingStrategy>(initial.strategy);
+  const [applyCompression, setApplyCompression] = useState<boolean>(initial.applyCompression);
+  const [snapToGrid, setSnapToGrid] = useState<boolean>(true);
+  const [snapshots, setSnapshots] = useState<PackingSnapshot[]>(initial.snapshots);
+
+  // Undo / Redo history for placements
+  const [history, setHistory] = useState<PlacedItem[][]>([initial.placements]);
+  const [historyIndex, setHistoryIndex] = useState(0);
+  const dragSnapshotRef = useRef<PlacedItem[] | null>(null);
+
+  // Viewport controls
+  const [selectedInstanceId, setSelectedInstanceId] = useState<string | null>(null);
+  const [activePocketId, setActivePocketId] = useState<string | null>(null);
+  const [xrayMode, setXrayMode] = useState(false);
+  const [explodeAmount, setExplodeAmount] = useState(0);
+  const [showGrid, setShowGrid] = useState(true);
+  const [showCoG, setShowCoG] = useState(false);
+  const [showBagPhoto, setShowBagPhoto] = useState(true);
+  const [dragAxisMode, setDragAxisMode] = useState<'xz' | 'y'>('xz');
+  const [cameraPresetRequest, setCameraPresetRequest] = useState<{
+    preset: CameraPreset;
+    seq: number;
+  } | null>(null);
+
+  // Playback sequence
+  const [playbackStepLimit, setPlaybackStepLimit] = useState<number | null>(null);
+  const [isPlayingSequence, setIsPlayingSequence] = useState(false);
+
+  // Derived real-time collisions & spatial metrics
+  const itemsById = useMemo(() => new Map(items.map((it) => [it.id, it])), [items]);
+  const collisions = useMemo(
+    () => detectCollisions(placements, bag, itemsById),
+    [placements, bag, itemsById]
+  );
+  const metrics = useMemo(
+    () => computeMetrics(bag, items, placements, unpackedInstanceIds, lastRuntimeMs),
+    [bag, items, placements, unpackedInstanceIds, lastRuntimeMs]
+  );
+
+  // Persist workspace locally (debounced)
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        const data: SavedState = {
+          bag,
+          items,
+          placements,
+          strategy,
+          applyCompression,
+          snapshots,
+        };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+      } catch {
+        // Ignore localStorage quota overflow when large photos are uploaded
+      }
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [bag, items, placements, strategy, applyCompression, snapshots]);
+
+  const pushHistory = useCallback(
+    (next: PlacedItem[]) => {
+      setHistory((prev) => {
+        const sliced = prev.slice(0, historyIndex + 1);
+        const updated = [...sliced, next];
+        if (updated.length > 30) updated.shift();
+        return updated;
+      });
+      setHistoryIndex((idx) => Math.min(29, idx + 1));
+    },
+    [historyIndex]
+  );
+
+  const runPack = useCallback(
+    (
+      nextBag: BagSpec = bag,
+      nextItems: GearItem[] = items,
+      nextStrategy: PackingStrategy = strategy,
+      nextCompression: boolean = applyCompression,
+      keepLocked = true
+    ) => {
+      const result = run3DBinPacking(nextBag, nextItems, {
+        strategy: nextStrategy,
+        applyCompression: nextCompression,
+        existingPlacements: keepLocked ? placements : [],
+      });
+      setPlacements(result.placements);
+      setUnpackedInstanceIds(result.unpackedInstanceIds);
+      setLastRuntimeMs(result.metrics.runtimeMs);
+      setPlaybackStepLimit(null);
+      setIsPlayingSequence(false);
+      pushHistory(result.placements);
+    },
+    [bag, items, strategy, applyCompression, placements, pushHistory]
+  );
+
+  // Playback timer
+  useEffect(() => {
+    if (!isPlayingSequence) return;
+    const total = placements.length;
+    if (total === 0) {
+      setIsPlayingSequence(false);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setPlaybackStepLimit((prev) => {
+        const cur = prev === null ? 0 : prev;
+        if (cur >= total) {
+          setIsPlayingSequence(false);
+          return null;
+        }
+        return cur + 1;
+      });
+    }, 520);
+    return () => window.clearInterval(timer);
+  }, [isPlayingSequence, placements.length]);
+
+  const handleTogglePlaySequence = () => {
+    if (isPlayingSequence) {
+      setIsPlayingSequence(false);
+    } else {
+      setPlaybackStepLimit((prev) => (prev === null || prev >= placements.length ? 0 : prev));
+      setIsPlayingSequence(true);
+    }
+  };
+
+  const handleUndo = useCallback(() => {
+    if (historyIndex <= 0) return;
+    const target = history[historyIndex - 1];
+    setHistoryIndex(historyIndex - 1);
+    setPlacements(target);
+  }, [history, historyIndex]);
+
+  const handleRedo = useCallback(() => {
+    if (historyIndex >= history.length - 1) return;
+    const target = history[historyIndex + 1];
+    setHistoryIndex(historyIndex + 1);
+    setPlacements(target);
+  }, [history, historyIndex]);
+
+  const handleMovePlacement = useCallback((instanceId: string, newPos: Vec3, newPocketId: string) => {
+    setPlacements((prev) => {
+      if (!dragSnapshotRef.current) dragSnapshotRef.current = prev;
+      return prev.map((p) =>
+        p.instanceId === instanceId ? { ...p, position: newPos, pocketId: newPocketId } : p
+      );
+    });
+  }, []);
+
+  const handleDragEnd = useCallback(() => {
+    dragSnapshotRef.current = null;
+    setPlacements((current) => {
+      pushHistory(current);
+      return current;
+    });
+  }, [pushHistory]);
+
+  const handleRotateSelected = useCallback(
+    (axis: 'x' | 'y' | 'z') => {
+      if (!selectedInstanceId) return;
+      setPlacements((prev) => {
+        const next = prev.map((p) =>
+          p.instanceId === selectedInstanceId ? rotatePlacement90(p, axis) : p
+        );
+        pushHistory(next);
+        return next;
+      });
+    },
+    [selectedInstanceId, pushHistory]
+  );
+
+  const handleDropSelected = useCallback(() => {
+    if (!selectedInstanceId) return;
+    setPlacements((prev) => {
+      const target = prev.find((p) => p.instanceId === selectedInstanceId);
+      if (!target) return prev;
+      const dropped = dropItemToSurface(target, prev, bag);
+      const next = prev.map((p) => (p.instanceId === selectedInstanceId ? dropped : p));
+      pushHistory(next);
+      return next;
+    });
+  }, [selectedInstanceId, bag, pushHistory]);
+
+  const handleDropAllGravity = useCallback(() => {
+    setPlacements((prev) => {
+      // Sort lowest to highest so stacked items settle naturally on top of lower ones
+      const sorted = [...prev].sort((a, b) => a.position.y - b.position.y);
+      const settled: PlacedItem[] = [];
+      for (const pl of sorted) {
+        if (pl.locked) {
+          settled.push(pl);
+        } else {
+          settled.push(dropItemToSurface(pl, settled, bag));
+        }
+      }
+      pushHistory(settled);
+      return settled;
+    });
+  }, [bag, pushHistory]);
+
+  const handleToggleLock = useCallback(
+    (instanceId: string) => {
+      setPlacements((prev) => {
+        const next = prev.map((p) =>
+          p.instanceId === instanceId ? { ...p, locked: !p.locked } : p
+        );
+        pushHistory(next);
+        return next;
+      });
+    },
+    [pushHistory]
+  );
+
+  const handleChangeSelectedPocket = (pocketId: string) => {
+    if (!selectedInstanceId) return;
+    const pocket = bag.pockets.find((p) => p.id === pocketId);
+    if (!pocket) return;
+    setPlacements((prev) => {
+      const next = prev.map((p) => {
+        if (p.instanceId !== selectedInstanceId) return p;
+        return {
+          ...p,
+          pocketId,
+          position: {
+            x: pocket.offsetX,
+            y: pocket.offsetY + p.size.y / 2,
+            z: pocket.offsetZ,
+          },
+        };
+      });
+      pushHistory(next);
+      return next;
+    });
+  };
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (inInput) return;
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if (e.key === 'Escape') {
+        setSelectedInstanceId(null);
+      } else if (e.key.toLowerCase() === 'r' && selectedInstanceId) {
+        e.preventDefault();
+        handleRotateSelected(e.shiftKey ? 'x' : 'y');
+      } else if (e.key.toLowerCase() === 'd' && selectedInstanceId) {
+        e.preventDefault();
+        handleDropSelected();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedInstanceId, handleUndo, handleRedo, handleRotateSelected, handleDropSelected]);
+
+  const requestCamera = (preset: CameraPreset) => {
+    setCameraPresetRequest((prev) => ({ preset, seq: (prev?.seq ?? 0) + 1 }));
+  };
+
+  const selectedPlacement = placements.find((p) => p.instanceId === selectedInstanceId) ?? null;
+  const selectedItem = selectedPlacement ? itemsById.get(selectedPlacement.itemId) ?? null : null;
+
+  const navTabs: Array<{ id: InspectorTab; label: string }> = [
+    { id: 'bag', label: 'Bag & Pockets' },
+    { id: 'items', label: 'Items' },
+    { id: 'packer', label: 'Packer' },
+    { id: 'manifest', label: 'Manifest' },
+  ];
+
+  return (
+    <div className="h-[100dvh] w-full flex flex-col overflow-hidden bg-[#F4F5F7] text-[#111827]">
+      {/* Top Bar Contract: 3 clean zones separated by gap-8 */}
+      <header className="no-print h-14 px-5 bg-white border-b border-slate-200 flex items-center justify-between gap-8 shrink-0 z-20">
+        <span
+          className="text-lg font-semibold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+          style={{ fontFamily: 'var(--font-display)' }}
+        >
+          PackForm
+        </span>
+
+        <nav className="flex items-center gap-6 overflow-x-auto no-scrollbar">
+          {navTabs.map((t) => {
+            const active = tab === t.id && sidebarOpen;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => {
+                  setTab(t.id);
+                  setSidebarOpen(true);
+                }}
+                className={`relative py-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  active
+                    ? 'text-slate-900'
+                    : 'text-slate-500 hover:text-slate-900'
+                }`}
+              >
+                {t.label}
+                {active && (
+                  <span className="absolute left-0 right-0 -bottom-[17px] h-[2px] bg-[#EA580C]" />
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <button
+          type="button"
+          onClick={() => runPack(bag, items, strategy, applyCompression, true)}
+          className="px-4 py-2 rounded-lg bg-[#EA580C] text-white text-xs font-semibold hover:bg-[#C2410C] active:scale-[0.99] transition-all whitespace-nowrap shrink-0"
+        >
+          Auto-Pack 3D
+        </button>
+      </header>
+
+      {/* Main studio workspace */}
+      <div className="flex-1 flex min-h-0 relative overflow-hidden">
+        {/* Left inspector sidebar */}
+        {sidebarOpen && (
+          <aside className="no-print w-[336px] max-w-[92vw] h-full bg-white border-r border-slate-200 flex flex-col shrink-0 z-10 max-md:absolute max-md:left-0 max-md:top-0 max-md:bottom-0 max-md:shadow-xl">
+            <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2 shrink-0">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-slate-900 truncate">{bag.name}</div>
+                <div className="font-mono tabular-nums text-[11px] text-slate-500 truncate">
+                  {bag.width}×{bag.height}×{bag.depth} cm · {metrics.totalCapacityLiters.toFixed(1)} L
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(false)}
+                aria-label="Collapse inspector panel"
+                className="p-1.5 rounded-md text-slate-400 hover:text-slate-800 hover:bg-slate-100 transition-colors"
+              >
+                <PanelLeftClose className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto studio-scroll p-4">
+              {tab === 'bag' && (
+                <BagPocketPanel
+                  bag={bag}
+                  presets={BAG_PRESETS}
+                  activePocketId={activePocketId}
+                  showBagPhoto={showBagPhoto}
+                  onToggleShowBagPhoto={() => setShowBagPhoto((v) => !v)}
+                  onSelectPreset={(preset) => {
+                    setBag(preset);
+                    setActivePocketId(null);
+                    setSelectedInstanceId(null);
+                    runPack(preset, items, strategy, applyCompression, false);
+                    requestCamera('iso');
+                  }}
+                  onUpdateBag={(nextBag, repack) => {
+                    setBag(nextBag);
+                    if (repack) {
+                      runPack(nextBag, items, strategy, applyCompression, false);
+                      requestCamera('iso');
+                    }
+                  }}
+                  onFocusPocket={setActivePocketId}
+                />
+              )}
+
+              {tab === 'items' && (
+                <ItemsPanel
+                  bag={bag}
+                  items={items}
+                  placements={placements}
+                  unpackedInstanceIds={unpackedInstanceIds}
+                  selectedInstanceId={selectedInstanceId}
+                  onAddItems={(newItems) => {
+                    const next = [...items, ...newItems];
+                    setItems(next);
+                    runPack(bag, next, strategy, applyCompression, true);
+                  }}
+                  onUpdateItem={(itemId, patch) => {
+                    const next = items.map((it) => (it.id === itemId ? { ...it, ...patch } : it));
+                    setItems(next);
+                    runPack(bag, next, strategy, applyCompression, true);
+                  }}
+                  onDeleteItem={(itemId) => {
+                    const next = items.filter((it) => it.id !== itemId);
+                    setItems(next);
+                    if (selectedItem?.id === itemId) setSelectedInstanceId(null);
+                    runPack(bag, next, strategy, applyCompression, true);
+                  }}
+                  onSelectInstance={(id) => {
+                    setSelectedInstanceId(id);
+                  }}
+                  onToggleLock={handleToggleLock}
+                />
+              )}
+
+              {tab === 'packer' && (
+                <PackerPanel
+                  bag={bag}
+                  strategy={strategy}
+                  applyCompression={applyCompression}
+                  snapToGrid={snapToGrid}
+                  metrics={metrics}
+                  collisions={collisions}
+                  totalPlaced={placements.length}
+                  playbackStepLimit={playbackStepLimit}
+                  isPlayingSequence={isPlayingSequence}
+                  onChangeStrategy={(nextStrategy) => {
+                    setStrategy(nextStrategy);
+                    runPack(bag, items, nextStrategy, applyCompression, true);
+                  }}
+                  onToggleCompression={(nextComp) => {
+                    setApplyCompression(nextComp);
+                    runPack(bag, items, strategy, nextComp, true);
+                  }}
+                  onToggleSnapToGrid={setSnapToGrid}
+                  onRunAutoPack={() => runPack(bag, items, strategy, applyCompression, false)}
+                  onDropAllGravity={handleDropAllGravity}
+                  onSetPlaybackStep={(step) => {
+                    setIsPlayingSequence(false);
+                    setPlaybackStepLimit(step);
+                  }}
+                  onTogglePlaySequence={handleTogglePlaySequence}
+                  onFocusPocket={setActivePocketId}
+                />
+              )}
+
+              {tab === 'manifest' && (
+                <ManifestPanel
+                  bag={bag}
+                  items={items}
+                  placements={placements}
+                  unpackedInstanceIds={unpackedInstanceIds}
+                  metrics={metrics}
+                  snapshots={snapshots}
+                  onSaveSnapshot={(label) => {
+                    const snap: PackingSnapshot = {
+                      id: `snap-${Date.now()}`,
+                      label,
+                      savedAt: new Date().toISOString(),
+                      bagId: bag.id,
+                      strategy,
+                      placements: placements.map((p) => ({ ...p })),
+                      utilizationPct: metrics.utilizationPct,
+                      weightG: metrics.totalWeightG,
+                    };
+                    setSnapshots((prev) => [snap, ...prev]);
+                  }}
+                  onLoadSnapshot={(snap) => {
+                    setStrategy(snap.strategy);
+                    setPlacements(snap.placements);
+                    pushHistory(snap.placements);
+                  }}
+                  onDeleteSnapshot={(snapId) => {
+                    setSnapshots((prev) => prev.filter((s) => s.id !== snapId));
+                  }}
+                  onSelectInstance={(id) => {
+                    setSelectedInstanceId(id);
+                  }}
+                />
+              )}
+            </div>
+          </aside>
+        )}
+
+        {/* Dominant 3D viewport */}
+        <main className="flex-1 min-w-0 h-full relative bg-[#ECEFF4]">
+          <BabylonViewport
+            bag={bag}
+            items={items}
+            placements={placements}
+            collisions={collisions}
+            metrics={metrics}
+            selectedInstanceId={selectedInstanceId}
+            activePocketId={activePocketId}
+            onSelectInstance={setSelectedInstanceId}
+            onMovePlacement={handleMovePlacement}
+            onDragEnd={handleDragEnd}
+            xrayMode={xrayMode}
+            explodeAmount={explodeAmount}
+            showGrid={showGrid}
+            showCoG={showCoG}
+            showBagPhoto={showBagPhoto}
+            dragAxisMode={dragAxisMode}
+            snapToGrid={snapToGrid}
+            playbackStepLimit={playbackStepLimit}
+            cameraPresetRequest={cameraPresetRequest}
+          />
+
+          {/* Top-left floating camera & tool bar */}
+          <div className="no-print absolute top-3.5 left-3.5 z-10 flex flex-wrap items-center gap-1.5 max-w-[calc(100%-260px)]">
+            {!sidebarOpen && (
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(true)}
+                aria-label="Open inspector panel"
+                className="h-8 px-2.5 rounded-lg bg-white/88 backdrop-blur-md border border-slate-200/90 shadow-sm text-slate-700 hover:text-slate-900 inline-flex items-center gap-1.5 text-xs font-medium"
+              >
+                <PanelLeftOpen className="w-3.5 h-3.5" /> Panel
+              </button>
+            )}
+
+            <div className="h-8 p-0.5 rounded-lg bg-white/88 backdrop-blur-md border border-slate-200/90 shadow-sm flex items-center gap-0.5">
+              {(['iso', 'front', 'top', 'side'] as CameraPreset[]).map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => requestCamera(preset)}
+                  className="px-2.5 h-full rounded-md text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors capitalize whitespace-nowrap"
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+
+            <div className="h-8 p-0.5 rounded-lg bg-white/88 backdrop-blur-md border border-slate-200/90 shadow-sm flex items-center gap-0.5">
+              <ViewportToggle
+                active={xrayMode}
+                onClick={() => setXrayMode((v) => !v)}
+                label="X-Ray"
+                icon={<Scan className="w-3.5 h-3.5" />}
+              />
+              <ViewportToggle
+                active={showGrid}
+                onClick={() => setShowGrid((v) => !v)}
+                label="Grid"
+                icon={<Grid className="w-3.5 h-3.5" />}
+              />
+              <ViewportToggle
+                active={showCoG}
+                onClick={() => setShowCoG((v) => !v)}
+                label="CoG"
+                icon={<Crosshair className="w-3.5 h-3.5" />}
+              />
+              <ViewportToggle
+                active={dragAxisMode === 'y'}
+                onClick={() => setDragAxisMode((m) => (m === 'xz' ? 'y' : 'xz'))}
+                label={dragAxisMode === 'y' ? 'Lift Y' : 'Move XZ'}
+                icon={<MoveVertical className="w-3.5 h-3.5" />}
+              />
+            </div>
+
+            <div className="h-8 px-2.5 rounded-lg bg-white/88 backdrop-blur-md border border-slate-200/90 shadow-sm flex items-center gap-2">
+              <Layers className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <span className="text-[11px] font-medium text-slate-600 whitespace-nowrap">
+                Explode
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={explodeAmount}
+                onChange={(e) => setExplodeAmount(parseFloat(e.target.value))}
+                aria-label="Explode pockets view"
+                className="cad-slider w-16"
+              />
+            </div>
+
+            <div className="h-8 p-0.5 rounded-lg bg-white/88 backdrop-blur-md border border-slate-200/90 shadow-sm flex items-center">
+              <button
+                type="button"
+                disabled={historyIndex <= 0}
+                onClick={handleUndo}
+                title="Undo (Ctrl+Z)"
+                aria-label="Undo"
+                className="px-2 h-full rounded-md text-slate-600 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-35"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={historyIndex >= history.length - 1}
+                onClick={handleRedo}
+                title="Redo (Ctrl+Shift+Z)"
+                aria-label="Redo"
+                className="px-2 h-full rounded-md text-slate-600 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-35"
+              >
+                <Redo2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Top-right compact numeric readout */}
+          <div className="no-print absolute top-3.5 right-3.5 z-10 h-8 px-3 rounded-lg bg-white/88 backdrop-blur-md border border-slate-200/90 shadow-sm flex items-center gap-3 text-xs font-mono tabular-nums text-slate-800 whitespace-nowrap">
+            <span>{metrics.utilizationPct}% full</span>
+            <span aria-hidden="true" className="text-slate-300">|</span>
+            <span>{(metrics.totalWeightG / 1000).toFixed(2)} kg</span>
+            <span aria-hidden="true" className="text-slate-300">|</span>
+            <span
+              className={
+                collisions.totalIssues > 0
+                  ? 'text-red-600 font-semibold inline-flex items-center gap-1'
+                  : 'text-emerald-700 font-medium'
+              }
+            >
+              {collisions.totalIssues > 0 && <AlertTriangle className="w-3.5 h-3.5" />}
+              {collisions.totalIssues === 0
+                ? '0 collisions'
+                : `${collisions.totalIssues} ${collisions.totalIssues === 1 ? 'issue' : 'issues'}`}
+            </span>
+          </div>
+
+          {/* Contextual floating selected-item toolbar */}
+          {selectedPlacement && selectedItem && (
+            <div className="no-print absolute bottom-9 left-1/2 -translate-x-1/2 z-10 max-w-[94%] px-3 py-2 rounded-xl bg-white/95 backdrop-blur-md border border-slate-200 shadow-lg flex flex-wrap items-center gap-2.5 text-xs">
+              <div className="flex items-center gap-2 pr-2 border-r border-slate-200 min-w-0">
+                <span
+                  className="w-3 h-3 rounded-sm shrink-0 border border-black/10"
+                  style={{ backgroundColor: selectedItem.color }}
+                />
+                <div className="min-w-0">
+                  <div className="font-semibold text-slate-900 truncate max-w-[160px]">
+                    {selectedItem.name}
+                  </div>
+                  <div className="font-mono tabular-nums text-[10px] text-slate-500">
+                    {selectedPlacement.size.x}×{selectedPlacement.size.y}×{selectedPlacement.size.z}{' '}
+                    cm · {selectedItem.weightG}g
+                  </div>
+                </div>
+              </div>
+
+              <select
+                value={selectedPlacement.pocketId}
+                onChange={(e) => handleChangeSelectedPocket(e.target.value)}
+                aria-label="Move item to pocket"
+                className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700 focus:outline-none focus:border-[#EA580C]"
+              >
+                {bag.pockets.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                onClick={() => handleRotateSelected('y')}
+                title="Rotate 90° horizontally (R)"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium whitespace-nowrap"
+              >
+                <RotateCw className="w-3.5 h-3.5" /> Rot Y
+              </button>
+              <button
+                type="button"
+                onClick={() => handleRotateSelected('x')}
+                title="Tilt 90° forward (Shift+R)"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium whitespace-nowrap"
+              >
+                <RotateCw className="w-3.5 h-3.5" /> Tilt X
+              </button>
+              <button
+                type="button"
+                onClick={handleDropSelected}
+                title="Drop onto surface (D)"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium whitespace-nowrap"
+              >
+                <ArrowDownToLine className="w-3.5 h-3.5" /> Drop
+              </button>
+              <button
+                type="button"
+                onClick={() => handleToggleLock(selectedPlacement.instanceId)}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border font-medium whitespace-nowrap ${
+                  selectedPlacement.locked
+                    ? 'border-[#EA580C] bg-[#EA580C]/10 text-[#C2410C]'
+                    : 'border-slate-200 hover:bg-slate-50 text-slate-700'
+                }`}
+              >
+                {selectedPlacement.locked ? (
+                  <>
+                    <Lock className="w-3.5 h-3.5" /> Locked
+                  </>
+                ) : (
+                  <>
+                    <Unlock className="w-3.5 h-3.5" /> Lock
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+
+          {/* Live collision alert toast (only visible when overlapping/out-of-bounds) */}
+          {collisions.totalIssues > 0 && (
+            <div
+              role="alert"
+              className="no-print absolute bottom-9 right-3.5 z-10 w-64 rounded-xl border border-red-200 bg-white/95 backdrop-blur-md shadow-lg p-3 space-y-2"
+            >
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-red-700">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>
+                  {collisions.totalIssues} collision{' '}
+                  {collisions.totalIssues === 1 ? 'detected' : 'issues detected'}
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-600 space-y-0.5 max-h-24 overflow-y-auto">
+                {collisions.pairs.slice(0, 3).map((p) => (
+                  <div key={p.id} className="truncate">
+                    {p.aName} ↔ {p.bName}{' '}
+                    <span className="font-mono text-red-600">
+                      ({p.overlapX}×{p.overlapY}×{p.overlapZ}cm)
+                    </span>
+                  </div>
+                ))}
+                {collisions.boundaries.slice(0, 2).map((b) => (
+                  <div key={b.instanceId} className="truncate">
+                    {b.itemName} outside {b.pocketName}{' '}
+                    <span className="font-mono text-amber-700">(+{b.maxOverflowCm}cm)</span>
+                  </div>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => runPack(bag, items, strategy, applyCompression, false)}
+                className="w-full py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-700 transition-colors"
+              >
+                Resolve collisions
+              </button>
+            </div>
+          )}
+
+          {/* Discreet interaction hint */}
+          <div className="no-print pointer-events-none absolute bottom-2.5 left-3.5 text-[11px] text-slate-500">
+            Drag item to move · Hold Shift to lift vertically · Drag empty space to orbit · R to
+            rotate
+          </div>
+        </main>
+      </div>
+    </div>
+  );
+}
+
+const ViewportToggle: React.FC<{
+  active: boolean;
+  onClick: () => void;
+  label: string;
+  icon: React.ReactNode;
+}> = ({ active, onClick, label, icon }) => (
+  <button
+    type="button"
+    onClick={onClick}
+    className={`px-2 h-full rounded-md inline-flex items-center gap-1 text-xs font-medium transition-colors whitespace-nowrap ${
+      active
+        ? 'bg-slate-900 text-white'
+        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+    }`}
+  >
+    {icon}
+    <span className="hidden lg:inline">{label}</span>
+  </button>
+);
