@@ -23,10 +23,13 @@ interface PackerPanelProps {
   snapToGrid: boolean;
   metrics: PackingMetrics;
   collisions: CollisionReport;
+  excludedPocketIds: string[];
   totalPlaced: number;
   playbackStepLimit: number | null;
   isPlayingSequence: boolean;
   onChangeStrategy: (s: PackingStrategy) => void;
+  onRefreshComparison?: () => void;
+  comparisonStale?: boolean;
   onToggleCompression: (v: boolean) => void;
   onToggleSnapToGrid: (v: boolean) => void;
   onRunAutoPack: () => void;
@@ -62,10 +65,13 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
   snapToGrid,
   metrics,
   collisions,
+  excludedPocketIds,
   totalPlaced,
   playbackStepLimit,
   isPlayingSequence,
   onChangeStrategy,
+  onRefreshComparison,
+  comparisonStale,
   onToggleCompression,
   onToggleSnapToGrid,
   onRunAutoPack,
@@ -152,12 +158,23 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
           </button>
         </div>
 
-        {/* Strategy comparison matrix */}
-        {strategyComparison.length > 0 && (
-          <div className="pt-2">
-            <div className="text-[11px] font-medium text-slate-500 mb-1.5">
+        {/* Strategy comparison matrix (cached / on-demand) */}
+        <div className="pt-2">
+          <div className="flex items-center justify-between mb-1.5">
+            <span className="text-[11px] font-medium text-slate-500">
               Strategy comparison
-            </div>
+            </span>
+            {onRefreshComparison && (
+              <button
+                type="button"
+                onClick={onRefreshComparison}
+                className="text-[11px] font-medium text-[#EA580C] hover:text-[#C2410C] whitespace-nowrap"
+              >
+                {strategyComparison.length === 0 ? 'Compare modes' : comparisonStale ? 'Refresh' : 'Re-run'}
+              </button>
+            )}
+          </div>
+          {strategyComparison.length > 0 && (
             <div className="rounded-lg border border-slate-200 overflow-hidden bg-white">
               <table className="w-full text-[11px]">
                 <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
@@ -215,8 +232,8 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
                 </tbody>
               </table>
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </section>
 
       {/* Packing sequence playback */}
@@ -319,7 +336,7 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
           </svg>
           <div className="min-w-0 flex-1 space-y-1">
             <div className="text-xs font-semibold text-slate-900">
-              Balance {metrics.balanceScorePct}%
+              Modeled balance {metrics.balanceScorePct}%
             </div>
             <div className="font-mono tabular-nums text-[11px] text-slate-500">
               X {metrics.cogCm.x >= 0 ? '+' : ''}
@@ -328,7 +345,7 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
               {metrics.cogCm.z.toFixed(1)} cm
             </div>
             <p className="text-[11px] text-slate-500 leading-snug">
-              Optimal carry sits near center-back and lower half.
+              Approximated empty-bag mass center (center-back, 48% height) plus placed cargo.
             </p>
           </div>
         </div>
@@ -457,6 +474,30 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
                 </div>
               </div>
             ))}
+            {excludedPocketIds.length > 0 && (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-xs text-amber-900">
+                <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                <div className="min-w-0 leading-snug">
+                  Excluded {excludedPocketIds.length} invalid pocket
+                  {excludedPocketIds.length === 1 ? '' : 's'} from automatic packing until geometry
+                  is corrected.
+                </div>
+              </div>
+            )}
+            {collisions.weightLimitViolation && (
+              <div
+                className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-xs ${
+                  collisions.weightLimitViolation.severity === 'invalid'
+                    ? 'border-red-200 bg-red-50 text-red-800'
+                    : 'border-amber-200 bg-amber-50 text-amber-900'
+                }`}
+              >
+                <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                <div className="min-w-0 leading-snug">
+                  {collisions.weightLimitViolation.message}
+                </div>
+              </div>
+            )}
             {collisions.hazardWarnings.map((hw) => (
               <div
                 key={hw.id}

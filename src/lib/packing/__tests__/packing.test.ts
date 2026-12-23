@@ -17,6 +17,13 @@ import {
   validateLockedPlacements,
   validatePocketGeometry,
 } from '../../binPacking.ts';
+import {
+  applyDragMove,
+  commitHistorySnapshot,
+  finishDragTransaction,
+  type DragHistoryState,
+} from '../../dragSession.ts';
+import { createConcurrencyGuard, resolveTrustedClientIp } from '../../serverGuards.ts';
 
 function makeBag(overrides: Partial<BagSpec> = {}): BagSpec {
   return {
@@ -208,10 +215,19 @@ test('overlapping pockets are reported AND solver prevents cross-pocket collisio
     makeItem({ id: 'i1', width: 18, height: 14, depth: 12, preferredPocketId: 'p1' }),
     makeItem({ id: 'i2', width: 18, height: 14, depth: 12, preferredPocketId: 'p2' }),
   ];
-  const res = run3DBinPacking(bag, items, { strategy: 'volume', applyCompression: false });
-  assert.equal(res.collisions.pairs.length, 0);
-  assert.equal(res.collisions.boundaries.length, 0);
-  assert.ok(res.pocketIssues.length >= 1);
+  const resDefault = run3DBinPacking(bag, items, { strategy: 'volume', applyCompression: false });
+  assert.deepEqual(resDefault.excludedPocketIds.sort(), ['p1', 'p2']);
+  assert.equal(resDefault.placements.length, 0);
+  assert.ok(resDefault.pocketIssues.length >= 1);
+
+  const resAllowed = run3DBinPacking(bag, items, {
+    strategy: 'volume',
+    applyCompression: false,
+    allowInvalidPockets: true,
+  });
+  assert.equal(resAllowed.collisions.pairs.length, 0);
+  assert.equal(resAllowed.collisions.boundaries.length, 0);
+  assert.ok(resAllowed.pocketIssues.length >= 1);
 });
 
 test('pocket extending outside bag interior is flagged', () => {
@@ -646,3 +662,277 @@ test('buildPackingMarkdown and buildPackingCsv export complete packing instructi
   assert.ok(csv.includes('"Passport, ID"'));
 });
 
+test('locked placement with mismatched itemId or copyIndex is rejected as identity_mismatch', () => {
+  const bag = makeBag();
+  const laptop = makeItem({ id: 'laptop', name: 'Laptop', width: 28, height: 2, depth: 18, weightG: 1600 });
+  const camera = makeItem({ id: 'camera', name: 'Camera', width: 10, height: 10, depth: 10, weightG: 500 });
+  const spoofedItemId: PlacedItem = {
+    instanceId: 'laptop',
+    itemId: 'camera',
+    copyIndex: 1,
+    pocketId: 'main',
+    position: { x: 0, y: 6, z: 0 },
+    baseSize: { x: 10, y: 10, z: 10 },
+    size: { x: 10, y: 10, z: 10 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 1,
+    locked: true,
+    compressed: false,
+  };
+  const mismatchedCopy = {
+    ...spoofedItemId,
+    itemId: 'laptop',
+    copyIndex: 2,
+    baseSize: { x: 28, y: 2, z: 18 },
+    size: { x: 28, y: 2, z: 18 },
+  };
+  const res1 = validateLockedPlacements([spoofedItemId], bag, [laptop, camera], false);
+  assert.equal(res1.validLocked.length, 0);
+  assert.equal(res1.conflicts.length, 1);
+  assert.equal(res1.conflicts[0].reason, 'identity_mismatch');
+
+  const res2 = validateLockedPlacements([mismatchedCopy], bag, [laptop, camera], false);
+  assert.equal(res2.validLocked.length, 0);
+  assert.equal(res2.conflicts.length, 1);
+  assert.equal(res2.conflicts[0].reason, 'identity_mismatch');
+});
+
+test('duplicate locked placements with identical instanceId are rejected even if non-overlapping', () => {
+  const bag = makeBag();
+  const cube = makeItem({ id: 'cube', name: 'Cube', width: 8, height: 8, depth: 8 });
+  const first: PlacedItem = {
+    instanceId: 'cube',
+    itemId: 'cube',
+    copyIndex: 1,
+    pocketId: 'main',
+    position: { x: -8, y: 5, z: 0 },
+    baseSize: { x: 8, y: 8, z: 8 },
+    size: { x: 8, y: 8, z: 8 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 1,
+    locked: true,
+    compressed: false,
+  };
+  const duplicate: PlacedItem = {
+    ...first,
+    position: { x: 8, y: 5, z: 0 },
+    packOrder: 2,
+  };
+  const res = validateLockedPlacements([first, duplicate], bag, [cube], false);
+  assert.equal(res.validLocked.length, 1);
+  assert.equal(res.conflicts.length, 1);
+  assert.equal(res.conflicts[0].reason, 'duplicate_instance');
+});
+
+test('bag maxWeightG marks invalid and preferredMaxWeightG marks warning', () => {
+  const bag = makeBag({ emptyWeightG: 1000, maxWeightG: 3000, preferredMaxWeightG: 2200 });
+  const light = makeItem({ id: 'light', width: 8, height: 8, depth: 8, weightG: 1000 });
+  const mid = makeItem({ id: 'mid', width: 8, height: 8, depth: 8, weightG: 1500 });
+  const heavy = makeItem({ id: 'heavy', width: 8, height: 8, depth: 8, weightG: 2500 });
+  const p = (id: string, x: number): PlacedItem => ({
+    instanceId: id,
+    itemId: id,
+    copyIndex: 1,
+    pocketId: 'main',
+    position: { x, y: 5, z: 0 },
+    size: { x: 8, y: 8, z: 8 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 1,
+    locked: false,
+    compressed: false,
+  });
+  const map = new Map([
+    [light.id, light],
+    [mid.id, mid],
+    [heavy.id, heavy],
+  ]);
+
+  const ok = detectCollisions([p('light', 0)], bag, map);
+  assert.equal(ok.weightLimitViolation, null);
+  assert.equal(ok.status, 'valid');
+
+  const warn = detectCollisions([p('mid', 0)], bag, map);
+  assert.equal(warn.status, 'warning');
+  assert.equal(warn.weightLimitViolation?.kind, 'preferred_weight');
+  assert.equal(warn.weightLimitViolation?.severity, 'warning');
+  assert.equal(warn.weightLimitViolation?.overByG, 300);
+
+  const fail = detectCollisions([p('heavy', 0)], bag, map);
+  assert.equal(fail.status, 'invalid');
+  assert.equal(fail.weightLimitViolation?.kind, 'max_weight');
+  assert.equal(fail.weightLimitViolation?.severity, 'invalid');
+  assert.equal(fail.weightLimitViolation?.overByG, 500);
+});
+
+test('relocation refinement uses shared support scoring and avoids unstable overhangs', () => {
+  const bag = makeBag({
+    width: 32,
+    height: 42,
+    depth: 22,
+    pockets: [
+      {
+        id: 'main',
+        name: 'Main',
+        type: 'main',
+        width: 30,
+        height: 24,
+        depth: 12,
+        offsetX: 0,
+        offsetY: 1,
+        offsetZ: 0,
+        color: '#3B82F6',
+        accessPriority: 4,
+      },
+    ],
+  });
+  const items = [
+    makeItem({ id: 'base', width: 10, height: 10, depth: 10, weightG: 800, allowRotation: false }),
+    makeItem({ id: 'wide', width: 18, height: 8, depth: 10, weightG: 600, allowRotation: false }),
+    makeItem({ id: 'cap', width: 10, height: 10, depth: 10, weightG: 400, allowRotation: false }),
+  ];
+  const res = run3DBinPacking(bag, items, { strategy: 'volume', applyCompression: false });
+  assert.equal(res.placements.length, 3);
+  assert.equal(res.collisions.stabilityWarnings.length, 0);
+  assert.equal(res.validationStatus, 'valid');
+});
+
+test('overflowing pockets are excluded from automatic packing by default', () => {
+  const bag = makeBag({
+    width: 30,
+    depth: 20,
+    pockets: [
+      {
+        id: 'good',
+        name: 'Good Pocket',
+        type: 'main',
+        width: 12,
+        height: 20,
+        depth: 14,
+        offsetX: -8, // [-14, -2]: valid and disjoint from bad pocket
+        offsetY: 1,
+        offsetZ: 0,
+        color: '#3B82F6',
+        accessPriority: 3,
+      },
+      {
+        id: 'bad',
+        name: 'Overflow Pocket',
+        type: 'front',
+        width: 20,
+        height: 20,
+        depth: 12,
+        offsetX: 10, // [0, 20]: exceeds bag interior maxX = 14.5, does not overlap good
+        offsetY: 1,
+        offsetZ: 0,
+        color: '#EA580C',
+        accessPriority: 5,
+      },
+    ],
+  });
+  const item = makeItem({ id: 'gear', width: 10, height: 10, depth: 10 });
+  const res = run3DBinPacking(bag, [item], { strategy: 'access', applyCompression: false });
+  assert.ok(res.excludedPocketIds.includes('bad'));
+  assert.equal(res.placements.length, 1);
+  assert.equal(res.placements[0].pocketId, 'good');
+});
+
+test('drag session preserves final move synchronously and keeps pre-drag undo snapshot', () => {
+  const initial: PlacedItem[] = [
+    {
+      instanceId: 'a',
+      itemId: 'a',
+      copyIndex: 1,
+      pocketId: 'main',
+      position: { x: 0, y: 5, z: 0 },
+      size: { x: 8, y: 8, z: 8 },
+      rotationDeg: { x: 0, y: 0, z: 0 },
+      packOrder: 1,
+      locked: false,
+      compressed: false,
+    },
+  ];
+  let state: DragHistoryState = {
+    current: initial,
+    history: [initial],
+    historyIndex: 0,
+    dragStartSnapshot: null,
+  };
+  state = applyDragMove(state, 'a', { x: 3, y: 5, z: 0 }, 'main');
+  state = applyDragMove(state, 'a', { x: 7, y: 5, z: -2 }, 'main');
+  const finished = finishDragTransaction(state);
+  assert.equal(finished.committed, true);
+  assert.deepEqual(finished.state.current[0].position, { x: 7, y: 5, z: -2 });
+  assert.equal(finished.state.history.length, 2);
+  assert.equal(finished.state.historyIndex, 1);
+  assert.deepEqual(finished.state.history[0][0].position, { x: 0, y: 5, z: 0 });
+
+  const afterOtherCommit = commitHistorySnapshot(finished.state, [
+    { ...finished.state.current[0], locked: true },
+  ]);
+  assert.equal(afterOtherCommit.history.length, 3);
+  assert.equal(afterOtherCommit.current[0].locked, true);
+});
+
+test('concurrency guard holds timed-out slot until underlying promise settles', async () => {
+  const guard = createConcurrencyGuard(1);
+  const release = guard.tryAcquire();
+  assert.ok(release);
+  assert.equal(guard.getInFlight(), 1);
+
+  let resolveWork!: () => void;
+  const underlyingWork = new Promise<void>((resolve) => {
+    resolveWork = resolve;
+  });
+  underlyingWork.finally(() => release());
+
+  // Simulate caller timing out before underlyingWork resolves
+  await assert.rejects(
+    Promise.race([
+      underlyingWork,
+      new Promise<void>((_, reject) => setTimeout(() => reject(new Error('timeout')), 10)),
+    ]),
+    /timeout/
+  );
+
+  // Slot MUST remain occupied while underlyingWork is still running
+  assert.equal(guard.getInFlight(), 1);
+  assert.equal(guard.tryAcquire(), null);
+
+  resolveWork();
+  await underlyingWork;
+  await Promise.resolve();
+
+  // Released cleanly once settled; calling release again is a no-op
+  release();
+  assert.equal(guard.getInFlight(), 0);
+  const reacquired = guard.tryAcquire();
+  assert.ok(reacquired);
+  reacquired();
+});
+
+test('resolveTrustedClientIp respects bounded proxy hops and ignores spoofed headers', () => {
+  assert.equal(
+    resolveTrustedClientIp({
+      remoteAddress: '10.0.0.1',
+      xForwardedFor: '1.2.3.4, 198.51.100.22',
+      trustProxyHops: 1,
+    }),
+    '198.51.100.22'
+  );
+  assert.equal(
+    resolveTrustedClientIp({
+      remoteAddress: '10.0.0.1',
+      xForwardedFor: '9.9.9.9, 203.0.113.5, 198.51.100.22',
+      trustProxyHops: 2,
+    }),
+    '203.0.113.5'
+  );
+  assert.equal(
+    resolveTrustedClientIp({
+      remoteAddress: '10.0.0.1',
+      xForwardedFor: '1.2.3.4, 198.51.100.22',
+      trustProxyHops: 0,
+    }),
+    '10.0.0.1'
+  );
+});

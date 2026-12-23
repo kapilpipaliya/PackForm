@@ -400,7 +400,7 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
           />
         </div>
 
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-3 gap-1.5">
           <DimensionField
             label="Empty wt (g)"
             value={bag.emptyWeightG}
@@ -417,6 +417,34 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
             step={250}
             onChange={(v) => updateBagDimensions({ maxWeightG: Math.round(v) })}
           />
+          <label className="block">
+            <span className="text-[10px] text-slate-500 block leading-tight mb-0.5">
+              Target (g)
+            </span>
+            <input
+              type="number"
+              value={bag.preferredMaxWeightG ?? ''}
+              placeholder="Optional"
+              min={1000}
+              max={35000}
+              step={250}
+              onChange={(e) => {
+                const raw = e.target.value.trim();
+                if (!raw) {
+                  onUpdateBag({ ...bag, preferredMaxWeightG: undefined });
+                  return;
+                }
+                const parsed = parseFloat(raw);
+                if (Number.isFinite(parsed)) {
+                  onUpdateBag({
+                    ...bag,
+                    preferredMaxWeightG: Math.max(1000, Math.min(35000, Math.round(parsed))),
+                  });
+                }
+              }}
+              className="w-full rounded-md border border-slate-200 bg-white px-2 py-1 font-mono tabular-nums text-xs text-slate-900 placeholder:text-slate-300 focus:outline-none focus:border-[#EA580C]"
+            />
+          </label>
         </div>
       </section>
 

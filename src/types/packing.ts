@@ -66,7 +66,10 @@ export interface BagSpec {
   /** Shell/padding wall thickness subtracted on each side for interior envelope checks */
   wallThicknessCm?: number;
   emptyWeightG: number;
+  /** Manufacturer-rated structural maximum load (empty bag + cargo) in grams */
   maxWeightG: number;
+  /** Optional user-defined preferred carry weight target in grams (warning threshold) */
+  preferredMaxWeightG?: number;
   shellColor: string;
   accentColor: string;
   photoUrl?: string;
@@ -172,6 +175,8 @@ export interface LockedConflict {
   itemName: string;
   reason:
     | 'missing_item'
+    | 'identity_mismatch'
+    | 'duplicate_instance'
     | 'missing_pocket'
     | 'dimension_mismatch'
     | 'out_of_pocket'
@@ -198,6 +203,16 @@ export interface HazardWarning {
   distanceCm: number;
 }
 
+export interface WeightLimitViolation {
+  kind: 'max_weight' | 'preferred_weight';
+  severity: 'invalid' | 'warning';
+  totalWeightG: number;
+  cargoWeightG: number;
+  limitG: number;
+  overByG: number;
+  message: string;
+}
+
 export interface CollisionReport {
   pairs: CollisionPair[];
   boundaries: BoundaryViolation[];
@@ -205,6 +220,7 @@ export interface CollisionReport {
   fragileViolations: FragileViolation[];
   stabilityWarnings: StabilityWarning[];
   hazardWarnings: HazardWarning[];
+  weightLimitViolation: WeightLimitViolation | null;
   collidingIds: Set<string>;
   boundaryIds: Set<string>;
   fragileViolationIds: Set<string>;
@@ -249,6 +265,7 @@ export interface PackingResult {
   unpackedInstanceIds: string[];
   lockedConflicts: LockedConflict[];
   pocketIssues: PocketIssue[];
+  excludedPocketIds: string[];
   metrics: PackingMetrics;
   collisions: CollisionReport;
   validationStatus: ValidationStatus;

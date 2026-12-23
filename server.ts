@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { createConcurrencyGuard, resolveTrustedClientIp } from './src/lib/serverGuards.ts';
 
 dotenv.config();
 
@@ -21,9 +22,15 @@ const RATE_WINDOW_MS = 10 * 60 * 1000;
 const RATE_LIMIT_MAX = 20;
 const MAX_CONCURRENT_REQUESTS = 4;
 const MODEL_TIMEOUT_MS = 25_000;
+const TRUST_PROXY_HOPS =
+  process.env.TRUST_PROXY_HOPS !== undefined &&
+  Number.isFinite(Number(process.env.TRUST_PROXY_HOPS)) &&
+  Number(process.env.TRUST_PROXY_HOPS) >= 0
+    ? Math.floor(Number(process.env.TRUST_PROXY_HOPS))
+    : 1;
 
 const rateBuckets = new Map<string, number[]>();
-let inFlightRequests = 0;
+const concurrencyGuard = createConcurrencyGuard(MAX_CONCURRENT_REQUESTS);
 
 function checkRateLimit(clientKey: string): boolean {
   const now = Date.now();
@@ -306,7 +313,8 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 
 async function createApp() {
   const app = express();
-  app.set('trust proxy', true);
+  // Trust only the configured rightmost reverse-proxy hops (avoids spoofed X-Forwarded-For)
+  app.set('trust proxy', TRUST_PROXY_HOPS > 0 ? TRUST_PROXY_HOPS : false);
   app.use(express.json({ limit: '12mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -314,20 +322,28 @@ async function createApp() {
   });
 
   app.post('/api/analyze-photo', async (req, res) => {
-    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const clientIp = resolveTrustedClientIp({
+      remoteAddress: req.socket.remoteAddress,
+      xForwardedFor: req.headers['x-forwarded-for'],
+      trustProxyHops: TRUST_PROXY_HOPS,
+    });
     if (!checkRateLimit(clientIp)) {
       return res.status(429).json({
         error: 'Too many photo scans in a short period. Please wait a few minutes and try again.',
       });
     }
 
-    if (inFlightRequests >= MAX_CONCURRENT_REQUESTS) {
+    const releaseSlot = concurrencyGuard.tryAcquire();
+    if (!releaseSlot) {
       return res.status(503).json({
         error: 'Photo analysis service is busy right now. Please retry in a moment.',
       });
     }
 
+    let slotDelegatedToPromise = false;
+
     if (!process.env.GEMINI_API_KEY) {
+      releaseSlot();
       return res.status(500).json({
         error: 'Photo analysis is not configured on the server yet.',
       });
@@ -335,19 +351,21 @@ async function createApp() {
 
     const { mode, imageBase64, mimeType = 'image/jpeg', contextHint = '' } = req.body ?? {};
     if (!imageBase64 || typeof imageBase64 !== 'string') {
+      releaseSlot();
       return res.status(400).json({ error: 'Missing image payload.' });
     }
     if (mode !== 'bag' && mode !== 'pocket' && mode !== 'items') {
+      releaseSlot();
       return res.status(400).json({ error: 'Invalid mode. Expected bag, pocket, or items.' });
     }
 
     const validatedImg = validateAndParseBase64Image(imageBase64, String(mimeType));
     if ('error' in validatedImg) {
+      releaseSlot();
       return res.status(400).json({ error: validatedImg.error });
     }
 
     const safeHint = typeof contextHint === 'string' ? contextHint.trim().slice(0, 200) : '';
-    inFlightRequests += 1;
 
     try {
       let prompt = '';
@@ -364,34 +382,40 @@ async function createApp() {
         schema = itemsSchema;
       }
 
-      const interaction = await withTimeout(
-        ai.interactions.create({
-          model: 'gemini-helium',
-          system_instruction:
-            'You are an industrial design measurement estimator. Return realistic metric estimates in cm and g with honest confidence scores. Never invent impossible dimensions.',
-          input: [
-            {
-              type: 'image',
-              mime_type: validatedImg.mime,
-              data: validatedImg.data,
-            },
-            {
-              type: 'text',
-              text: prompt,
-            },
-          ],
-          generation_config: {
-            thinking_level: 'low',
+      // Bind concurrency slot release strictly to the underlying model promise settlement
+      // so a timed-out HTTP response never frees the slot while the request is still running.
+      const modelPromise = ai.interactions.create({
+        model: 'gemini-helium',
+        system_instruction:
+          'You are an industrial design measurement estimator. Return realistic metric estimates in cm and g with honest confidence scores. Never invent impossible dimensions.',
+        input: [
+          {
+            type: 'image',
+            mime_type: validatedImg.mime,
+            data: validatedImg.data,
           },
-          response_format: {
+          {
             type: 'text',
-            mime_type: 'application/json',
-            schema,
+            text: prompt,
           },
-          store: false,
-        }),
-        MODEL_TIMEOUT_MS
+        ],
+        generation_config: {
+          thinking_level: 'low',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema,
+        },
+        store: false,
+      });
+      slotDelegatedToPromise = true;
+      modelPromise.then(
+        () => releaseSlot(),
+        () => releaseSlot()
       );
+
+      const interaction = await withTimeout(modelPromise, MODEL_TIMEOUT_MS);
 
       const rawText = interaction.output_text?.trim();
       if (!rawText) {
@@ -543,7 +567,9 @@ async function createApp() {
         error: 'Photo analysis could not be completed right now. Please try again shortly.',
       });
     } finally {
-      inFlightRequests = Math.max(0, inFlightRequests - 1);
+      if (!slotDelegatedToPromise) {
+        releaseSlot();
+      }
     }
   });
 

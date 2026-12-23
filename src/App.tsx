@@ -26,6 +26,12 @@ import {
   run3DBinPacking,
 } from './lib/binPacking';
 import {
+  applyDragMove,
+  commitHistorySnapshot,
+  finishDragTransaction,
+  type DragHistoryState,
+} from './lib/dragSession';
+import {
   loadLibrary,
   saveLibrary,
   upsertLibraryBag,
@@ -39,6 +45,7 @@ import type {
   PackingSnapshot,
   PackingStrategy,
   PlacedItem,
+  StrategyComparisonEntry,
   Vec3,
 } from './types/packing';
 import { BabylonViewport, type CameraPreset } from './components/BabylonViewport';
@@ -126,6 +133,7 @@ export default function App() {
     initial.unpackedInstanceIds
   );
   const [lockedConflicts, setLockedConflicts] = useState<LockedConflict[]>([]);
+  const [excludedPocketIds, setExcludedPocketIds] = useState<string[]>([]);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [lastRuntimeMs, setLastRuntimeMs] = useState(0);
 
@@ -136,12 +144,20 @@ export default function App() {
   const [library, setLibrary] = useState<MeasurementLibrary>(() => loadLibrary());
   const [isDragging, setIsDragging] = useState(false);
 
-  // Undo / Redo history kept strictly outside React state updaters
+  // Authoritative synchronous drag + undo/redo history state (never stale under React batching)
+  const dragHistoryRef = useRef<DragHistoryState>({
+    current: initial.placements,
+    history: [initial.placements],
+    historyIndex: 0,
+    dragStartSnapshot: null,
+  });
   const [history, setHistory] = useState<PlacedItem[][]>([initial.placements]);
   const [historyIndex, setHistoryIndex] = useState(0);
-  const placementsRef = useRef<PlacedItem[]>(initial.placements);
-  placementsRef.current = placements;
-  const dragStartSnapshotRef = useRef<PlacedItem[] | null>(null);
+
+  // Lazy cached strategy comparison (never recomputes 12 passes on edits in other tabs or while dragging)
+  const comparisonCacheRef = useRef<Map<string, StrategyComparisonEntry[]>>(new Map());
+  const [strategyComparison, setStrategyComparison] = useState<StrategyComparisonEntry[]>([]);
+  const [comparisonKey, setComparisonKey] = useState<string | null>(null);
 
   // Viewport controls
   const [selectedInstanceId, setSelectedInstanceId] = useState<string | null>(null);
@@ -180,11 +196,78 @@ export default function App() {
     [bag, items, placements, unpackedInstanceIds, lastRuntimeMs, collisions.status]
   );
 
-  // Memoized apples-to-apples strategy comparison (independent of drag positions)
-  const strategyComparison = useMemo(
-    () => compareStrategies(bag, items, { applyCompression, existingPlacements: [] }),
+  const currentComparisonKey = useMemo(
+    () =>
+      JSON.stringify({
+        b: {
+          w: bag.width,
+          h: bag.height,
+          d: bag.depth,
+          wt: bag.wallThicknessCm,
+          ew: bag.emptyWeightG,
+          mw: bag.maxWeightG,
+          pw: bag.preferredMaxWeightG,
+          p: bag.pockets.map((p) => [
+            p.id,
+            p.type,
+            p.width,
+            p.height,
+            p.depth,
+            p.offsetX,
+            p.offsetY,
+            p.offsetZ,
+            p.external,
+            p.accessPriority,
+          ]),
+        },
+        i: items.map((it) => [
+          it.id,
+          it.category,
+          it.shape,
+          it.width,
+          it.height,
+          it.depth,
+          it.weightG,
+          it.allowRotation,
+          it.keepUpright,
+          it.fragile,
+          it.compressible,
+          it.compressionRatio,
+          it.preferredPocketId,
+          it.quantity,
+        ]),
+        c: applyCompression,
+      }),
     [bag, items, applyCompression]
   );
+
+  const runStrategyComparison = useCallback(() => {
+    const cached = comparisonCacheRef.current.get(currentComparisonKey);
+    if (cached) {
+      setStrategyComparison(cached);
+      setComparisonKey(currentComparisonKey);
+      return;
+    }
+    const next = compareStrategies(bag, items, { applyCompression, existingPlacements: [] });
+    if (comparisonCacheRef.current.size > 16) {
+      const oldest = comparisonCacheRef.current.keys().next().value;
+      if (oldest !== undefined) comparisonCacheRef.current.delete(oldest);
+    }
+    comparisonCacheRef.current.set(currentComparisonKey, next);
+    setStrategyComparison(next);
+    setComparisonKey(currentComparisonKey);
+  }, [bag, items, applyCompression, currentComparisonKey]);
+
+  // Populate comparison lazily only when Packer tab is open and user is not dragging
+  useEffect(() => {
+    if (tab !== 'packer' || isDragging) return;
+    if (comparisonKey === currentComparisonKey) return;
+    const cached = comparisonCacheRef.current.get(currentComparisonKey);
+    if (cached) {
+      setStrategyComparison(cached);
+      setComparisonKey(currentComparisonKey);
+    }
+  }, [tab, isDragging, comparisonKey, currentComparisonKey]);
 
   // Persist local measurement library
   useEffect(() => {
@@ -212,22 +295,16 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [bag, items, placements, unpackedInstanceIds, strategy, applyCompression, snapshots]);
 
-  const commitPlacements = useCallback(
-    (next: PlacedItem[], nextUnpacked?: string[]) => {
-      setPlacements(next);
-      if (nextUnpacked) {
-        setUnpackedInstanceIds(nextUnpacked);
-      }
-      setHistory((prev) => {
-        const sliced = prev.slice(0, historyIndex + 1);
-        const updated = [...sliced, next];
-        if (updated.length > 30) updated.shift();
-        return updated;
-      });
-      setHistoryIndex((idx) => Math.min(29, idx + 1));
-    },
-    [historyIndex]
-  );
+  const commitPlacements = useCallback((next: PlacedItem[], nextUnpacked?: string[]) => {
+    const committed = commitHistorySnapshot(dragHistoryRef.current, next, 30);
+    dragHistoryRef.current = committed;
+    setPlacements(committed.current);
+    setHistory(committed.history);
+    setHistoryIndex(committed.historyIndex);
+    if (nextUnpacked) {
+      setUnpackedInstanceIds(nextUnpacked);
+    }
+  }, []);
 
   const runPack = useCallback(
     (
@@ -240,17 +317,25 @@ export default function App() {
       const result = run3DBinPacking(nextBag, nextItems, {
         strategy: nextStrategy,
         applyCompression: nextCompression,
-        existingPlacements: keepLocked ? placementsRef.current : [],
+        existingPlacements: keepLocked ? dragHistoryRef.current.current : [],
       });
       setLockedConflicts(result.lockedConflicts);
+      setExcludedPocketIds(result.excludedPocketIds);
       setLastRuntimeMs(result.metrics.runtimeMs);
       setPlaybackStepLimit(null);
       setIsPlayingSequence(false);
-      setStatusNotice(
-        result.lockedConflicts.length > 0
-          ? `${result.lockedConflicts.length} locked item(s) had conflicts and were re-evaluated.`
-          : null
-      );
+      const messages: string[] = [];
+      if (result.lockedConflicts.length > 0) {
+        messages.push(
+          `${result.lockedConflicts.length} locked item(s) had conflicts and were re-evaluated.`
+        );
+      }
+      if (result.excludedPocketIds.length > 0) {
+        messages.push(
+          `${result.excludedPocketIds.length} invalid pocket(s) excluded from auto-pack.`
+        );
+      }
+      setStatusNotice(messages.length > 0 ? messages.join(' ') : null);
       commitPlacements(result.placements, result.unpackedInstanceIds);
     },
     [bag, items, strategy, applyCompression, commitPlacements]
@@ -287,48 +372,50 @@ export default function App() {
   };
 
   const handleUndo = useCallback(() => {
-    if (historyIndex <= 0) return;
-    const target = history[historyIndex - 1];
-    setHistoryIndex(historyIndex - 1);
+    const h = dragHistoryRef.current;
+    if (h.historyIndex <= 0) return;
+    const nextIdx = h.historyIndex - 1;
+    const target = h.history[nextIdx];
+    dragHistoryRef.current = { ...h, current: target, historyIndex: nextIdx, dragStartSnapshot: null };
+    setHistoryIndex(nextIdx);
     setPlacements(target);
     setUnpackedInstanceIds(computeUnpackedFromState(items, target));
-  }, [history, historyIndex, items]);
+  }, [items]);
 
   const handleRedo = useCallback(() => {
-    if (historyIndex >= history.length - 1) return;
-    const target = history[historyIndex + 1];
-    setHistoryIndex(historyIndex + 1);
+    const h = dragHistoryRef.current;
+    if (h.historyIndex >= h.history.length - 1) return;
+    const nextIdx = h.historyIndex + 1;
+    const target = h.history[nextIdx];
+    dragHistoryRef.current = { ...h, current: target, historyIndex: nextIdx, dragStartSnapshot: null };
+    setHistoryIndex(nextIdx);
     setPlacements(target);
     setUnpackedInstanceIds(computeUnpackedFromState(items, target));
-  }, [history, historyIndex, items]);
+  }, [items]);
 
   const handleMovePlacement = useCallback((instanceId: string, newPos: Vec3, newPocketId: string) => {
-    if (!dragStartSnapshotRef.current) {
-      dragStartSnapshotRef.current = placementsRef.current;
-      setIsDragging(true);
-    }
-    setPlacements((prev) =>
-      prev.map((p) =>
-        p.instanceId === instanceId ? { ...p, position: newPos, pocketId: newPocketId } : p
-      )
-    );
+    const wasDragging = dragHistoryRef.current.dragStartSnapshot !== null;
+    const nextState = applyDragMove(dragHistoryRef.current, instanceId, newPos, newPocketId);
+    dragHistoryRef.current = nextState;
+    if (!wasDragging) setIsDragging(true);
+    setPlacements(nextState.current);
   }, []);
 
   const handleDragEnd = useCallback(() => {
-    const startSnap = dragStartSnapshotRef.current;
-    dragStartSnapshotRef.current = null;
+    const { state: nextState, committed } = finishDragTransaction(dragHistoryRef.current, 30);
+    dragHistoryRef.current = nextState;
     setIsDragging(false);
-    if (!startSnap) return;
-    const finalPlacements = placementsRef.current;
-    if (finalPlacements !== startSnap) {
-      commitPlacements(finalPlacements);
+    if (committed) {
+      setPlacements(nextState.current);
+      setHistory(nextState.history);
+      setHistoryIndex(nextState.historyIndex);
     }
-  }, [commitPlacements]);
+  }, []);
 
   const handleRotateSelected = useCallback(
     (axis: 'x' | 'y' | 'z') => {
       if (!selectedInstanceId) return;
-      const next = placementsRef.current.map((p) =>
+      const next = dragHistoryRef.current.current.map((p) =>
         p.instanceId === selectedInstanceId ? rotatePlacement90(p, axis) : p
       );
       commitPlacements(next);
@@ -338,7 +425,7 @@ export default function App() {
 
   const handleDropSelected = useCallback(() => {
     if (!selectedInstanceId) return;
-    const current = placementsRef.current;
+    const current = dragHistoryRef.current.current;
     const target = current.find((p) => p.instanceId === selectedInstanceId);
     if (!target) return;
     const res = dropItemToSurfaceDetailed(target, current, bag, itemsById);
@@ -352,7 +439,7 @@ export default function App() {
   }, [selectedInstanceId, bag, itemsById, commitPlacements]);
 
   const handleDropAllGravity = useCallback(() => {
-    const sorted = [...placementsRef.current].sort((a, b) => a.position.y - b.position.y);
+    const sorted = [...dragHistoryRef.current.current].sort((a, b) => a.position.y - b.position.y);
     const settled: PlacedItem[] = [];
     let blockedCount = 0;
     for (const pl of sorted) {
@@ -374,7 +461,7 @@ export default function App() {
 
   const handleToggleLock = useCallback(
     (instanceId: string) => {
-      const next = placementsRef.current.map((p) =>
+      const next = dragHistoryRef.current.current.map((p) =>
         p.instanceId === instanceId ? { ...p, locked: !p.locked } : p
       );
       commitPlacements(next);
@@ -386,7 +473,7 @@ export default function App() {
     if (!selectedInstanceId) return;
     const pocket = bag.pockets.find((p) => p.id === pocketId);
     if (!pocket) return;
-    const next = placementsRef.current.map((p) => {
+    const next = dragHistoryRef.current.current.map((p) => {
       if (p.instanceId !== selectedInstanceId) return p;
       return {
         ...p,
@@ -612,10 +699,13 @@ export default function App() {
                   bag={bag}
                   strategy={strategy}
                   strategyComparison={strategyComparison}
+                  comparisonStale={comparisonKey !== currentComparisonKey}
+                  onRefreshComparison={runStrategyComparison}
                   applyCompression={applyCompression}
                   snapToGrid={snapToGrid}
                   metrics={metrics}
                   collisions={collisions}
+                  excludedPocketIds={excludedPocketIds}
                   totalPlaced={placements.length}
                   playbackStepLimit={playbackStepLimit}
                   isPlayingSequence={isPlayingSequence}
@@ -975,6 +1065,17 @@ export default function App() {
                     {sw.itemName} support only {sw.supportRatioPct}%
                   </div>
                 ))}
+                {collisions.weightLimitViolation && (
+                  <div
+                    className={`truncate ${
+                      collisions.weightLimitViolation.severity === 'invalid'
+                        ? 'text-red-700 font-medium'
+                        : 'text-amber-800'
+                    }`}
+                  >
+                    {collisions.weightLimitViolation.message}
+                  </div>
+                )}
                 {collisions.hazardWarnings.slice(0, 2).map((hw) => (
                   <div key={hw.id} className="truncate text-amber-800">
                     {hw.liquidItemName} near {hw.sensitiveItemName} ({hw.distanceCm}cm)

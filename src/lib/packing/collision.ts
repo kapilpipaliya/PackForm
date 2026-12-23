@@ -11,6 +11,7 @@ import type {
   PocketSpec,
   StabilityWarning,
   ValidationStatus,
+  WeightLimitViolation,
 } from '../../types/packing';
 import {
   EPS,
@@ -44,6 +45,7 @@ const LIQUID_HAZARD_DISTANCE_CM = 1.5;
  * - Hard fragile stacking constraint check
  * - Support stability ratio check for stacked items (<45% bottom support = warning)
  * - Liquid-near-electronics/camera separation warning (same pocket within 1.5 cm)
+ * - Bag maximum structural weight (invalid) and preferred carry weight (warning)
  */
 export function detectCollisions(
   placements: PlacedItem[],
@@ -243,22 +245,64 @@ export function detectCollisions(
     }
   }
 
+  // Weight limit validation (empty bag mass + placed cargo)
+  const cargoWeightG = Math.round(
+    entries.reduce((sum, e) => sum + (e.item?.weightG ?? 0), 0)
+  );
+  const totalWeightG = Math.round(Math.max(0, bag.emptyWeightG) + cargoWeightG);
+  let weightLimitViolation: WeightLimitViolation | null = null;
+
+  if (Number.isFinite(bag.maxWeightG) && bag.maxWeightG > 0 && totalWeightG > bag.maxWeightG) {
+    const overByG = Math.round(totalWeightG - bag.maxWeightG);
+    weightLimitViolation = {
+      kind: 'max_weight',
+      severity: 'invalid',
+      totalWeightG,
+      cargoWeightG,
+      limitG: bag.maxWeightG,
+      overByG,
+      message: `Total load (${(totalWeightG / 1000).toFixed(2)} kg) exceeds bag max rating (${(bag.maxWeightG / 1000).toFixed(2)} kg) by ${(overByG / 1000).toFixed(2)} kg.`,
+    };
+  } else if (
+    typeof bag.preferredMaxWeightG === 'number' &&
+    Number.isFinite(bag.preferredMaxWeightG) &&
+    bag.preferredMaxWeightG > 0 &&
+    totalWeightG > bag.preferredMaxWeightG
+  ) {
+    const overByG = Math.round(totalWeightG - bag.preferredMaxWeightG);
+    weightLimitViolation = {
+      kind: 'preferred_weight',
+      severity: 'warning',
+      totalWeightG,
+      cargoWeightG,
+      limitG: bag.preferredMaxWeightG,
+      overByG,
+      message: `Total load (${(totalWeightG / 1000).toFixed(2)} kg) exceeds preferred carry target (${(bag.preferredMaxWeightG / 1000).toFixed(2)} kg) by ${(overByG / 1000).toFixed(2)} kg.`,
+    };
+  }
+
   const totalIssues =
     pairs.length +
     boundaries.length +
     fragileViolations.length +
     pocketIssues.length +
     stabilityWarnings.length +
-    hazardWarnings.length;
+    hazardWarnings.length +
+    (weightLimitViolation ? 1 : 0);
 
   let status: ValidationStatus = 'valid';
-  if (pairs.length > 0 || boundaries.length > 0) {
+  if (
+    pairs.length > 0 ||
+    boundaries.length > 0 ||
+    weightLimitViolation?.severity === 'invalid'
+  ) {
     status = 'invalid';
   } else if (
     fragileViolations.length > 0 ||
     pocketIssues.length > 0 ||
     stabilityWarnings.length > 0 ||
-    hazardWarnings.length > 0
+    hazardWarnings.length > 0 ||
+    weightLimitViolation?.severity === 'warning'
   ) {
     status = 'warning';
   }
@@ -270,6 +314,7 @@ export function detectCollisions(
     fragileViolations,
     stabilityWarnings,
     hazardWarnings,
+    weightLimitViolation,
     collidingIds,
     boundaryIds,
     fragileViolationIds,
@@ -293,9 +338,13 @@ export function validateLockedPlacements(
   conflicts: LockedConflict[];
 } {
   const itemsById = new Map(items.map((it) => [it.id, it]));
-  const validInstanceIds = new Set(expandItemInstances(items).map((inst) => inst.instanceId));
+  // Authoritative manifest lookup: instanceId -> { item, copyIndex }
+  const instanceMap = new Map(
+    expandItemInstances(items).map((inst) => [inst.instanceId, inst])
+  );
   const pocketById = new Map(bag.pockets.map((p) => [p.id, p]));
   const bagInterior = getBagInteriorBounds(bag);
+  const seenInstanceIds = new Set<string>();
 
   const validLocked: PlacedItem[] = [];
   const conflicts: LockedConflict[] = [];
@@ -304,7 +353,18 @@ export function validateLockedPlacements(
   for (const raw of existingPlacements) {
     if (!raw.locked) continue;
 
-    if (!validInstanceIds.has(raw.instanceId)) {
+    if (seenInstanceIds.has(raw.instanceId)) {
+      conflicts.push({
+        instanceId: raw.instanceId,
+        itemName: itemsById.get(raw.itemId)?.name ?? raw.instanceId,
+        reason: 'duplicate_instance',
+        message: `Duplicate locked entry for ${raw.instanceId} was ignored.`,
+      });
+      continue;
+    }
+
+    const expectedInst = instanceMap.get(raw.instanceId);
+    if (!expectedInst) {
       conflicts.push({
         instanceId: raw.instanceId,
         itemName: itemsById.get(raw.itemId)?.name ?? raw.itemId,
@@ -314,7 +374,21 @@ export function validateLockedPlacements(
       continue;
     }
 
-    const item = itemsById.get(raw.itemId)!;
+    if (
+      raw.itemId !== expectedInst.item.id ||
+      raw.copyIndex !== expectedInst.copyIndex
+    ) {
+      conflicts.push({
+        instanceId: raw.instanceId,
+        itemName: expectedInst.item.name,
+        reason: 'identity_mismatch',
+        message: `Locked placement ${raw.instanceId} referenced mismatched item metadata (${raw.itemId} copy ${raw.copyIndex}); lock was released.`,
+      });
+      continue;
+    }
+
+    seenInstanceIds.add(raw.instanceId);
+    const item = expectedInst.item;
     const pocket = pocketById.get(raw.pocketId);
     if (!pocket) {
       conflicts.push({
