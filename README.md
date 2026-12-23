@@ -1,0 +1,333 @@
+# PackForm
+
+PackForm is an interactive full-stack 3D bag packing studio built with **React**, **TypeScript**, **Babylon.js**, **Express**, and **server-side Gemini Vision photo analysis**. Upload photos of your bag, pockets, and gear—or start from calibrated presets—then compute, validate, inspect, and fine-tune multi-pocket 3D packing arrangements with real-time collision detection, center-of-gravity balancing, and exportable step-by-step packing instructions.
+
+---
+
+## Table of Contents
+
+- [Core Features](#core-features)
+  - [1. Interactive 3D Viewport (Babylon.js)](#1-interactive-3d-viewport-babylonjs)
+  - [2. Bag & Pocket Studio](#2-bag--pocket-studio)
+  - [3. Gear Inventory & Flat-Lay Photo Scanning](#3-gear-inventory--flat-lay-photo-scanning)
+  - [4. Multi-Pocket 3D Bin Packing Engine](#4-multi-pocket-3d-bin-packing-engine)
+  - [5. Real-Time Validation & Safety Checks](#5-real-time-validation--safety-checks)
+  - [6. Playback, Undo/Redo & Keyboard Shortcuts](#6-playback-undoredo--keyboard-shortcuts)
+  - [7. Packing Checklist, Exports & Plan Comparison](#7-packing-checklist-exports--plan-comparison)
+  - [8. Measurement Library & Local Persistence](#8-measurement-library--local-persistence)
+- [Backend API & Security](#backend-api--security)
+- [Tech Stack](#tech-stack)
+- [Project Structure](#project-structure)
+- [Getting Started](#getting-started)
+- [Automated Testing](#automated-testing)
+- [Physical Modeling Notes & Limitations](#physical-modeling-notes--limitations)
+
+---
+
+## Core Features
+
+### 1. Interactive 3D Viewport (Babylon.js)
+
+PackForm renders a calibrated metric 3D studio (`1 unit = 1 cm`, resting on `Y = 0`) using Babylon.js PBR materials, three-point studio lighting, and soft exponential shadow maps.
+
+- **True Base-Size Geometry & Exact Rotation:** Item meshes (`box`, `cylinder`, `capsule`, `flat`) are built in their unrotated effective dimensions and oriented via extrinsic `X → Y → Z` quaternions (`qZ * qY * qX`), matching the solver's axis-aligned bounding box (AABB) extents in `src/lib/packing/orientations.ts`.
+- **Smooth Drag-and-Drop Manipulation:**
+  - Drag items across the **XZ** horizontal plane (default) or switch to **Lift Y** mode (or hold **Shift** while dragging) for vertical movement.
+  - Optional **0.5 cm grid snapping** for clean manual alignment.
+  - Drag callbacks are throttled with `requestAnimationFrame` while keeping GPU mesh movement immediate.
+  - Automatic pocket reassignment occurs when dragging an item near another pocket (unless the exploded view is active).
+  - The top-right status readout displays `Dragging…` during active drags and switches back to committed `Valid` / issue count on release.
+- **Camera & View Controls:**
+  - Smoothly animated camera presets: **Iso**, **Front**, **Top**, and **Side**.
+  - **X-Ray** mode lowers bag shell and compartment opacity to inspect deep interior packing.
+  - **Explode** slider (`0` to `1`) separates pockets along their anatomical axes (`laptop` back, `front`/`top` forward, `side`/`shoe` laterally) so nested items remain reachable and visible.
+  - **Grid** toggle shows or hides the 200 × 200 cm radial metric floor grid (5 cm minor / 10 cm major lines).
+  - **CoG** toggle renders a 3D Center-of-Gravity plumb sphere, vertical drop line, and floor ring reflecting the global empty-bag + cargo mass center.
+  - **Bag Photo Decal:** Optionally projects an uploaded bag reference photo onto the front face of the translucent 3D shell.
+- **World-Space Overlay Cages:** Selected, locked, colliding, out-of-bounds, fragile-violating, and unstable items display crisp axis-aligned wireframe cages in a dedicated overlay layer:
+  - **Red cage & link line:** Pairwise item collision (including cross-pocket overlaps).
+  - **Orange-red cage:** Boundary overflow (pocket or bag interior envelope) or heavy-on-fragile stacking violation.
+  - **Amber cage:** Unstable elevated overhang (`< 45%` bottom support).
+  - **Orange cage:** Currently selected item.
+  - **Slate cage:** Locked placement.
+- **Pocket Highlighting:** Hovering or expanding a pocket highlights it in 3D; invalid pockets (overlapping another pocket or overflowing the bag interior) are tinted amber/red.
+- **Context Menu & Graceful Fallback:** Selecting any item opens a bottom floating bar with pocket transfer, **Rot Y** (`90°`), **Tilt X** (`90°`), **Drop** (gravity settle), and **Lock/Unlock**. Includes WebGL context-loss handling and a clean fallback summary card if WebGL is unavailable.
+
+---
+
+### 2. Bag & Pocket Studio
+
+Manage outer shell specifications and individual compartments in the **Bag & Pockets** tab.
+
+- **Calibrated Bag Presets:**
+  - **Transit 40L Carry-On** (`34 × 52 × 24 cm`, `1,480 g` empty, `12 kg` max load, 5 pockets)
+  - **Metro 24L Tech Pack** (`30 × 46 × 19 cm`, `980 g` empty, `8 kg` max load, 4 pockets including a `25 cm` tall external side water pocket sized for a 750 ml bottle)
+  - **Weekender 55L Duffel** (`58 × 30 × 34 cm`, `1,240 g` empty, `18 kg` max load, 3 pockets including end shoe tunnel and external organizer)
+- **Bag Photo Scanning:** Upload a photo of any backpack, carry-on, duffel, or sling (with an optional scale/context note). Server-side vision analysis estimates outer dimensions, empty/max weight, dominant shell color, material, confidence score, and 3–6 sized compartments positioned cleanly inside the bag envelope.
+- **Individual Pocket Photo Scanning:** Scan a single pouch, sleeve, or organizer compartment to append a sized pocket option directly to your current bag.
+- **Custom Pocket Configuration:**
+  - Add blank pockets, edit names, remove compartments (keeps at least 1), and tune `W / H / D` plus relative `Off X / Base Y / Off Z` coordinates.
+  - Supported pocket types: **Main Cavity** (`main`), **Laptop Sleeve** (`laptop`), **Front Pocket** (`front`), **Top Stash** (`top`), **Side Sleeve** (`side`), **Shoe Tunnel** (`shoe`), and **Mesh Organizer** (`mesh`).
+  - External pockets (`external: true` or `type === 'side'`) are exempt from the main bag interior envelope check, accounting for outer side bottle sleeves and protruding zip organizers.
+  - Wall thickness (`wallThicknessCm`, default `0.5 cm`) is subtracted on each side when validating internal pockets against the outer shell envelope.
+- **Measurement Provenance & Confirmation:** AI-estimated bags and pockets display an inline amber confirmation strip with the estimated confidence percentage and a one-click **Confirm** button. Manually editing any outer bag or pocket dimension automatically upgrades `measurementSource` from `'ai_estimate'` to `'user_confirmed'`.
+
+---
+
+### 3. Gear Inventory & Flat-Lay Photo Scanning
+
+Organize every item you plan to pack in the **Items** tab.
+
+- **Preloaded Starter Loadout:** Ships with 13 realistic travel items (packing cubes, travel sneakers, dopp kit, rolled shell jacket, mirrorless camera case, 14-inch laptop, 11-inch tablet, charger & cable pouch, A5 notebook, sunglasses hard case, passport wallet, and 750 ml insulated bottle).
+- **Single-Item & Flat-Lay Photo Detection:** Upload a photo of one item or up to 10 items laid out together (with an optional scale hint such as a phone or 1 L bottle). Vision analysis detects distinct items, estimates dimensions (`cm`), weight (`g`), 3D shape, dominant color, category, and physical packing flags with per-item confidence scores.
+- **Manual Item Creation & Editing:**
+  - Full control over `W / H / D` (`cm`), `Weight` (`g`), `Quantity` (`1–10` in UI, up to `12` instances expanded by the engine), **Shape** (`box`, `cylinder`, `capsule`, `flat`), **Category** (`apparel`, `electronics`, `toiletries`, `footwear`, `liquids`, `camera`, `documents`, `accessories`, `gear`), color swatch, and **Preferred Pocket** (`auto` or a specific compartment).
+  - **Physical Constraint Flags:**
+    - `Allow rotation`: Permits 90-degree multi-axis re-orientation.
+    - `Keep upright`: Locks tilt so only horizontal Y-axis spins are allowed.
+    - `Fragile`: Prevents heavy non-fragile items (`≥ 350 g`) from stacking on top and strictly disables compression (`compressible: false`, `compressionRatio: 0`).
+    - `Compressible`: Allows soft apparel/pouches to shrink up to `35%` along depth (and slightly in width/height) when compression is toggled on.
+- **Search, Filtering & Locking:** Search by item name or category, filter by assigned/preferred pocket or **Unpacked**, expand inline editors, lock/unlock specific placements before re-packing, and confirm photo-estimated measurements (auto-confirmed on manual dimension or weight edits).
+
+---
+
+### 4. Multi-Pocket 3D Bin Packing Engine
+
+The packing engine lives under `src/lib/packing/` (re-exported via `src/lib/binPacking.ts`) as a modular, deterministic, constraint-aware solver.
+
+- **Pre-Solve Pocket Validation (`pocketValidation.ts`):** Detects pockets that exceed the bag interior envelope or intersect other pockets before packing begins.
+- **Locked-Placement Validation Stage (`collision.ts`):** Never blindly trusts previously locked placements. Before entering the obstacle map, every locked item is checked for:
+  - Missing item in the current gear list (`missing_item`)
+  - Missing target pocket (`missing_pocket`)
+  - Dimension mismatch after item editing (`dimension_mismatch`)
+  - Pocket overflow (`out_of_pocket`) or bag envelope overflow (`out_of_bag`)
+  - Overlap with another accepted locked item (`collision`)
+  - Invalid locks are released with explicit conflict messages so they can be safely re-packed.
+- **Global Spatial Occupancy (`solver.ts`):** Maintains a single shared obstacle registry across **all** pockets so overlapping pocket geometry can never produce undetected cross-pocket item collisions.
+- **Shape-Aware Overlap Refinement (`geometry.ts`):** Checks exact AABB overlap first, then applies normalized Minkowski ellipse separation for pairs of upright cylinders so diagonal bottle corner clearance does not cause false-positive collisions.
+- **Three Packing Strategies:**
+  - **Volume Heuristic (`volume`):** Multi-start Extreme-Point heuristic optimizing low placement, tight wall/face contact, and 6-axis rotation (alternate passes drop the flat-height bias so soft rolls can stand vertically inside narrow side gaps).
+  - **Weight Balanced (`weight`):** Optimizes the **global Center of Gravity**—combining empty bag mass, placed cargo, and the candidate item—keeping heavy items low and near the back panel.
+  - **Quick Access (`access`):** Routes documents, accessories, and fragile gear toward front, top, and upper layers while keeping deep cavities for bulkier base cargo.
+- **Multi-Start Deterministic Search & Relocation Pass:**
+  - Runs 4 deterministic item orderings per strategy (`strategy`, `volume_desc`, `heavy_flat_first`, `base_area_desc`).
+  - Runs an exhaustive secondary relocation pass (`refineByRelocation`) for any remaining unpacked items, scanning all pockets, orientations, and floor anchor points without early-break shortcuts.
+  - Ranks candidates by packed item count first, then strictly penalizes hard collisions, boundary overflows, fragile stacking violations, liquid-near-electronics hazards, and unstable overhangs, breaking ties by strategy objective.
+- **Soft Separation & Stability Scoring:**
+  - Adds a separation penalty (`+650`) when a liquid would sit within `1.5 cm` of electronics or camera gear in the same pocket, and lowers liquid affinity for `laptop` compartments.
+  - Adds an overhang penalty (`+420`) for elevated items with less than `45%` bottom support area.
+- **Gravity Settling (`gravity.ts`):** Drops items onto the pocket floor or onto same-pocket items directly underneath (`dropItemToSurfaceDetailed`), validating containment and global cross-pocket collision before accepting the drop.
+- **Authoritative Metrics (`metrics.ts`):** Always derives `unpackedInstanceIds` directly from the expanded manifest vs. active placements, and reports total/per-pocket capacity, utilization percentage, cargo weight, empty-bag + cargo global CoG coordinates, cargo-only CoG, balance score, runtime (`ms`), and validation status.
+- **Side-by-Side Strategy Comparison:** The **Packer** tab computes an apples-to-apples comparison table across **Volume**, **Weight**, and **Access** (fit count, volume %, balance %, validation check). Click any row to apply that strategy immediately.
+
+---
+
+### 5. Real-Time Validation & Safety Checks
+
+Every edit, drag, rotation, gravity drop, or re-pack runs `detectCollisions()` across the entire bag and reports an authoritative status:
+
+- **`valid`:** Zero errors or warnings.
+- **`warning`:** Non-fatal safety or geometry issues detected:
+  - **Fragile stacking violations:** Heavy non-fragile item (`≥ 350 g`) resting directly on a fragile item.
+  - **Pocket geometry issues:** Overlapping pockets or internal pockets extending past the bag interior wall thickness.
+  - **Stability warnings:** Elevated items resting on `< 45%` of their bottom footprint area.
+  - **Liquid hazard warnings:** Items in the `liquids` category placed within `1.5 cm` of `electronics` or `camera` items inside the same pocket.
+- **`invalid`:** Hard physical failures:
+  - Pairwise item collisions (same-pocket or cross-pocket, with exact overlap extents in cm and volume in cm³).
+  - Boundary overflows (item exceeding its pocket bounds or the bag interior envelope, reporting overflow axes and max cm).
+
+All active issues appear both in the **Packer → Constraint validation** breakdown and in the live bottom-right viewport alert toast with a one-click **Resolve issues** button.
+
+---
+
+### 6. Playback, Undo/Redo & Keyboard Shortcuts
+
+- **Step-by-Step Packing Sequence:** Placements receive a deep-to-front `packOrder` (prioritizing deeper `accessPriority`, lower `Y`, and rear `Z`). Use the **Play/Pause** button or range slider in the **Packer** tab to watch the bag fill step by step in 3D.
+- **Undo / Redo History:** Maintains up to 30 snapshots strictly outside React state updaters. Continuous pointer drags are collapsed into a single undo transaction (`dragStartSnapshotRef`).
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl+Z` / `Cmd+Z` | Undo last placement change |
+| `Ctrl+Shift+Z` / `Cmd+Shift+Z` | Redo |
+| `R` | Rotate selected item `90°` horizontally (Y axis) |
+| `Shift+R` | Tilt selected item `90°` forward (X axis) |
+| `D` | Drop selected item onto surface below (gravity) |
+| `Shift` (hold while dragging) | Drag selected item vertically along the Y axis |
+| `Escape` | Deselect active item |
+
+---
+
+### 7. Packing Checklist, Exports & Plan Comparison
+
+The **Manifest** tab turns your 3D packing arrangement into an actionable packing guide:
+
+- **Interactive Packing Checklist:** Ordered by step number with completion checkboxes, pocket assignments, effective dimensions, weight, and `compressed` notes. Clicking any row selects and highlights the item in 3D.
+- **Export Formats:**
+  - **Markdown (`.md`):** Formatted packing summary with bag dimensions, utilization, total weight breakdown, global balance score, validation status, step-by-step table (with `Fragile`, `Upright`, `Compressed`, `Locked` flags), and an unpacked items list.
+  - **CSV (`.csv`):** Spreadsheet-ready manifest including `Step`, `Item`, `Category`, `Pocket`, dimensions, weight, `Pos_X/Y/Z`, `Rot_X/Y/Z`, flags, and measurement `Source` (RFC-4180 escaped).
+  - **JSON (`.json`):** Full portable payload with timestamp, bag spec, metrics, item catalog, and ordered placements.
+  - **Print Sheet:** Uses print-optimized styling (`no-print` hides chrome/viewport controls) for clean physical printouts.
+- **Saved Plan Comparison:** Save named layout snapshots and compare them side-by-side (`Plan`, `Vol`, `Bal`, `Wt`, strategy, piece count, and validation status). Click any snapshot to restore it instantly, or delete obsolete layouts.
+
+---
+
+### 8. Measurement Library & Local Persistence
+
+- **Saved Bags & Gear Library (`src/lib/library.ts`):** Save custom-measured bags and favorite gear items locally for fast reuse across packing sessions, with confirmation status preserved.
+- **Browser Storage Keys:**
+  - `packform_studio_v1`: Debounced workspace state (active bag, gear items, placements, unpacked IDs, strategy, compression toggle, and saved plan snapshots). Recomputes `unpackedInstanceIds` authoritatively on load.
+  - `packform_library_v1`: Local bag library (up to 20 saved bags) and gear item library (up to 60 saved items).
+- Storage quota errors (for example, from multiple large inline photos) are safely ignored without crashing the app.
+
+---
+
+## Backend API & Security
+
+The Express server (`server.ts`) serves both the API routes and the frontend (mounting Vite middleware in development and serving `/dist` in production).
+
+| Endpoint | Method | Purpose |
+| :--- | :--- | :--- |
+| `/api/health` | `GET` | Lightweight health check (`{ ok: true }`) |
+| `/api/analyze-photo` | `POST` | Analyzes base64 images via Gemini (`gemini-helium`) for `mode: 'bag' \| 'pocket' \| 'items'` |
+
+### Request Payload (`POST /api/analyze-photo`)
+
+```json
+{
+  "mode": "bag | pocket | items",
+  "imageBase64": "<data URL or raw base64>",
+  "mimeType": "image/jpeg",
+  "contextHint": "Optional scale note (max 200 chars)"
+}
+```
+
+### Server-Side Hardening
+
+- **Sliding-Window Rate Limiting:** `20` requests per `10 minutes` per client IP (`429`).
+- **Concurrency Guard:** Max `4` simultaneous in-flight vision requests (`503`).
+- **Magic-Byte Image Validation:** Inspects file signatures directly (`JPEG`, `PNG`, `WebP`, `GIF`), enforces payload size limits (`< 7.5 MB` / `10.5M` base64 chars), and rejects empty or mismatched payloads (`400`).
+- **Timeout Guard:** `25 s` model timeout (`504`).
+- **Strict Output Validation:** Rejects non-finite or out-of-range measurements instead of silently clamping bad estimates (`422`), enforces allowed enum sets and hex colors, and caps returned items (`10`) and pockets (`8`).
+- **Fragile Invariant Enforcement:** Ensures `fragile: true` always forces `compressible: false` and `compressionRatio: 0`.
+- **Sanitized Error Responses:** Full diagnostics stay in server logs; clients receive clean, actionable error messages without stack traces or internal secrets.
+
+---
+
+## Tech Stack
+
+- **Frontend:** React 19, TypeScript 7, Vite 8, Tailwind CSS v4, Lucide React
+- **3D Engine:** Babylon.js (`@babylonjs/core` v9.40)
+- **Backend:** Express 4, `tsx` (dev), Node.js (prod), `dotenv`
+- **AI Vision:** `@google/genai` (Interactions API with `gemini-helium`, server-side only)
+- **Testing:** Node.js built-in test runner (`node:test`) via `tsx`
+
+---
+
+## Project Structure
+
+```text
+├── server.ts                          # Express server, hardened /api/analyze-photo, Vite/dist serving
+├── metadata.json                      # App metadata & capabilities
+├── index.html                         # HTML entry point
+├── package.json                       # Scripts & dependencies
+├── tsconfig.json                      # TypeScript config
+├── vite.config.ts                     # Vite + Tailwind config
+└── src/
+    ├── App.tsx                        # Studio shell, history, drag transactions, library & shortcuts
+    ├── main.tsx                       # React root
+    ├── index.css                      # Tailwind v4 & print styles
+    ├── data/
+    │   └── presets.ts                 # 3 calibrated bag presets, 13 starter items, color palettes
+    ├── types/
+    │   └── packing.ts                 # Shared TypeScript interfaces for bags, items, validation & exports
+    ├── components/
+    │   ├── BabylonViewport.tsx        # 3D scene, PBR materials, drag behavior, overlays & CoG marker
+    │   ├── BagPocketPanel.tsx         # Bag/pocket scanning, presets, dimensions, saved bag library
+    │   ├── ItemsPanel.tsx             # Flat-lay scanning, item editor, filters, saved gear library
+    │   ├── PackerPanel.tsx            # Strategies, comparison table, playback, CoG chart & validation
+    │   ├── ManifestPanel.tsx          # Checklist, MD/CSV/JSON/Print exports & saved plan comparison
+    │   └── PhotoUploadZone.tsx        # Drag-and-drop photo uploader with hint input
+    └── lib/
+        ├── binPacking.ts              # Barrel export for the packing engine & exporters
+        ├── imageUtils.ts              # Client photo resizing & /api/analyze-photo wrapper
+        ├── library.ts                 # localStorage bag & gear measurement library helpers
+        └── packing/
+            ├── geometry.ts            # Bounds, AABB helpers, compression, gap distance, cylinder refinement
+            ├── orientations.ts        # Extrinsic XYZ rotation extents & 90° rotation helper
+            ├── pocketValidation.ts    # Bag interior envelope & pairwise pocket overlap checks
+            ├── collision.ts           # Global collision, lock validation, fragile/stability/hazard checks
+            ├── gravity.ts             # Same-pocket surface gravity drop with post-drop validation
+            ├── metrics.ts             # Global CoG, utilization, unpacked derivation & pocket load
+            ├── solver.ts              # Multi-start solver, relocation pass & compareStrategies()
+            ├── export.ts              # Markdown & CSV packing instruction builders
+            └── __tests__/
+                └── packing.test.ts    # 18 automated unit & randomized property tests
+```
+
+---
+
+## Getting Started
+
+### Prerequisites
+
+- Node.js 22+
+- A Gemini API key (optional—required only for `/api/analyze-photo` photo scanning; all 3D packing, presets, editing, validation, library, and export features work without an API key)
+
+### Environment Variables
+
+Configure these in `.env` (see `.env.example`):
+
+```env
+GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
+APP_URL="http://localhost:3000"
+```
+
+### Scripts
+
+| Command | Description |
+| :--- | :--- |
+| `npm run dev` | Starts the Express + Vite development server on port `3000` (`tsx server.ts`) |
+| `npm run build` | Builds the production frontend bundle into `dist/` |
+| `npm start` | Runs the production Express server (`node server.ts`) |
+| `npm run lint` | Runs TypeScript type checking (`tsc --noEmit`) |
+| `npm test` | Runs the automated packing engine test suite (`18` tests) |
+| `npm run clean` | Removes build artifacts (`dist`, `server.js`) |
+
+---
+
+## Automated Testing
+
+Run the test suite with:
+
+```bash
+npm test
+```
+
+The suite (`src/lib/packing/__tests__/packing.test.ts`) verifies **18** test cases:
+
+1. Exact fit inside pocket passes with zero violations
+2. Pocket boundary overflow (`0.1 cm`) is flagged
+3. Face-touching items produce zero false-positive collisions
+4. True overlap (`0.1 cm`) produces a collision
+5. Overlapping pockets are flagged **and** the solver prevents cross-pocket collisions
+6. Internal pocket overflowing the bag interior envelope is flagged
+7. Locked item whose dimensions changed is rejected as `dimension_mismatch` instead of trusted
+8. Gravity drop rejects cross-pocket support and collisions
+9. Rotating a cylinder bottle updates its true base-preserving AABB extents
+10. Fragile items are never compressed and heavy items cannot stack on them
+11. Metrics authoritatively derive `unpackedInstanceIds` even when omitted from saved state
+12. All 3 preset bags × all 3 strategies pass pocket geometry and yield `valid` status (zero errors/warnings)
+13. Randomized property test (25 trials): solver never emits overlapping, out-of-bounds, or fragile-violating items
+14. Elevated overhang (`< 45%` bottom support) triggers a stability warning and populates `unstableIds`
+15. Liquid within `1.5 cm` of electronics/camera in the same pocket warns; separate pockets stay clean
+16. Upright cylinder diagonal corner overlap refinement avoids false-positive collisions
+17. `compareStrategies()` returns all 3 modes with `valid` statuses and 13/13 packed items on the default preset
+18. `buildPackingMarkdown()` and `buildPackingCsv()` export headers, step order, flags, CSV quoting, and unpacked items
+
+---
+
+## Physical Modeling Notes & Limitations
+
+- **Photo Measurements Are Estimates:** Single-camera photos have inherent depth and scale ambiguity. Always review AI-estimated dimensions (marked `Est. XX%`), supply a scale hint when possible, and confirm measurements with a ruler or tape measure before finalizing tight fits.
+- **Axis-Aligned Rigid/Semi-Rigid Envelopes:** Pockets and items are modeled as axis-aligned boxes (with elliptical horizontal refinement for pairs of upright cylinders). Real soft-sided bags can bulge, flex, or taper along curved seams.
+- **Local-Only Persistence:** Workspaces, snapshots, and saved libraries are currently stored in the browser's `localStorage` without user accounts or cloud sync.
