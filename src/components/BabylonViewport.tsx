@@ -468,7 +468,105 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
       captureRef.current = () => {
         try {
           scene.render();
-          return canvas.toDataURL('image/png');
+          const ls = labelStateRef.current;
+          if (!ls.showLabels || ls.placements.length === 0) {
+            return canvas.toDataURL('image/png');
+          }
+
+          const off = document.createElement('canvas');
+          off.width = canvas.width;
+          off.height = canvas.height;
+          const ctx = off.getContext('2d');
+          if (!ctx) return canvas.toDataURL('image/png');
+
+          ctx.drawImage(canvas, 0, 0, off.width, off.height);
+
+          const rw = engine.getRenderWidth();
+          const rh = engine.getRenderHeight();
+          const transform = scene.getTransformMatrix();
+          const viewport = camera.viewport.toGlobal(rw, rh);
+          const scale = off.width / Math.max(1, canvas.clientWidth || off.width);
+          const pocketMap = new Map(ls.bag.pockets.map((p) => [p.id, p]));
+          const itemMap = new Map(ls.items.map((it) => [it.id, it]));
+
+          const fontSize = Math.round(10 * scale);
+          const padX = Math.round(6 * scale);
+          const padY = Math.round(3 * scale);
+          const gap = Math.round(4 * scale);
+          const radius = Math.round(4 * scale);
+          const nameFont = `500 ${fontSize}px ui-sans-serif, system-ui, -apple-system, sans-serif`;
+          const wtFont = `400 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+
+          ctx.textBaseline = 'middle';
+
+          for (const pl of ls.placements) {
+            if (ls.playbackStepLimit !== null && pl.packOrder > ls.playbackStepLimit) continue;
+            const item = itemMap.get(pl.itemId);
+            if (!item) continue;
+
+            const mesh = itemMeshMapRef.current.get(pl.instanceId);
+            const pocket = pocketMap.get(pl.pocketId);
+            const exp = pocket
+              ? getPocketExplodeOffset(pocket, ls.bag, ls.explodeAmount)
+              : Vector3.Zero();
+            const worldPos = mesh
+              ? mesh.position.add(new Vector3(0, pl.size.y / 2 + 1.2, 0))
+              : new Vector3(
+                  pl.position.x + exp.x,
+                  pl.position.y + exp.y + pl.size.y / 2 + 1.2,
+                  pl.position.z + exp.z
+                );
+            const projected = Vector3.Project(worldPos, Matrix.Identity(), transform, viewport);
+            if (
+              projected.z < 0 ||
+              projected.z > 1 ||
+              projected.x < 0 ||
+              projected.x > off.width ||
+              projected.y < 0 ||
+              projected.y > off.height
+            ) {
+              continue;
+            }
+
+            const wtText =
+              item.weightG >= 1000
+                ? `${(item.weightG / 1000).toFixed(1)}kg`
+                : `${item.weightG}g`;
+
+            ctx.font = nameFont;
+            const nameW = ctx.measureText(item.name).width;
+            ctx.font = wtFont;
+            const wtW = ctx.measureText(wtText).width;
+
+            const boxW = nameW + gap + wtW + padX * 2;
+            const boxH = fontSize + padY * 2;
+            const bx = Math.max(2, Math.min(off.width - boxW - 2, projected.x - boxW / 2));
+            const by = Math.max(2, Math.min(off.height - boxH - 2, projected.y - boxH));
+
+            ctx.save();
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+            ctx.strokeStyle = 'rgba(148, 163, 184, 0.85)';
+            ctx.lineWidth = Math.max(1, scale * 0.8);
+            ctx.beginPath();
+            if (typeof ctx.roundRect === 'function') {
+              ctx.roundRect(bx, by, boxW, boxH, radius);
+            } else {
+              ctx.rect(bx, by, boxW, boxH);
+            }
+            ctx.fill();
+            ctx.stroke();
+
+            const ty = by + boxH / 2;
+            ctx.font = nameFont;
+            ctx.fillStyle = '#0F172A';
+            ctx.fillText(item.name, bx + padX, ty);
+            ctx.font = wtFont;
+            ctx.fillStyle = '#64748B';
+            ctx.fillText(wtText, bx + padX + nameW + gap, ty);
+            ctx.restore();
+          }
+
+          return off.toDataURL('image/png');
         } catch {
           return null;
         }

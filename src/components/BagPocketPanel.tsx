@@ -81,7 +81,6 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
 
       onUpdateBag(
         {
-          ...bag,
           id: `custom-bag-${Date.now()}`,
           name: analyzed.name || 'Uploaded Bag',
           brand: 'Photo Scan',
@@ -90,9 +89,14 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
           height: analyzed.height,
           depth: analyzed.depth,
           wallThicknessCm: 0.5,
+          bulgeAllowanceCm: 0,
+          clearanceBufferCm: 0,
           emptyWeightG: analyzed.emptyWeightG,
           maxWeightG: analyzed.maxWeightG,
+          preferredMaxWeightG: undefined,
+          emptyBagCog: undefined,
           shellColor: analyzed.shellColor || '#374151',
+          accentColor: '#EA580C',
           material: analyzed.material || 'Fabric',
           photoUrl: dataUrl,
           measurementSource: 'ai_estimate',
@@ -715,26 +719,33 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
                       />
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2 items-end">
-                      <DimensionField
-                        label="Opening taper (cm)"
-                        value={pocket.topTaperCm ?? 0}
-                        min={0}
-                        max={Math.max(0, Math.min(pocket.width, pocket.depth) - 3)}
-                        step={0.5}
-                        onChange={(v) => updatePocketField(pocket.id, { topTaperCm: v })}
-                      />
-                      <label className="flex items-center gap-1.5 text-[11px] text-slate-600 pb-1.5 cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          checked={Boolean(pocket.external)}
-                          onChange={(e) =>
-                            updatePocketField(pocket.id, { external: e.target.checked })
-                          }
-                          className="accent-[#EA580C]"
+                    <div className="space-y-1">
+                      <div className="grid grid-cols-2 gap-2 items-end">
+                        <DimensionField
+                          label="Opening taper (approx, cm)"
+                          value={pocket.topTaperCm ?? 0}
+                          min={0}
+                          max={Math.max(0, Math.min(pocket.width, pocket.depth) - 3)}
+                          step={0.5}
+                          onChange={(v) => updatePocketField(pocket.id, { topTaperCm: v })}
                         />
-                        External pocket
-                      </label>
+                        <label className="flex items-center gap-1.5 text-[11px] text-slate-600 pb-1.5 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(pocket.external)}
+                            onChange={(e) =>
+                              updatePocketField(pocket.id, { external: e.target.checked })
+                            }
+                            className="accent-[#EA580C]"
+                          />
+                          External pocket
+                        </label>
+                      </div>
+                      {(pocket.topTaperCm ?? 0) > 0 && (
+                        <p className="text-[10px] text-slate-400 leading-snug">
+                          Conservative symmetric narrowing at top opening, not an exact tapered solid.
+                        </p>
+                      )}
                     </div>
 
                     {pocket.measurementSource === 'ai_estimate' && (

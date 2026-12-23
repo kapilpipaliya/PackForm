@@ -265,12 +265,12 @@ The Express server (`server.ts`) serves both the API routes and the frontend (mo
             ├── orientations.ts        # Extrinsic XYZ rotation extents & 90° rotation helper
             ├── pocketValidation.ts    # Bag interior envelope & pairwise pocket overlap checks
             ├── collision.ts           # Global collision, lock identity/dup validation, weight/fragile/hazard checks
-            ├── gravity.ts             # Same-pocket surface gravity drop with post-drop validation
+            ├── gravity.ts             # Taper/shape-aware surface drop & exact-face clearance-aware auto-fix
             ├── metrics.ts             # Modeled global CoG (with custom emptyBagCog), utilization & pocket load
             ├── solver.ts              # Multi-start solver, shared candidate evaluator, relocation & comparison
             ├── export.ts              # Markdown & CSV packing instruction builders
             └── __tests__/
-                └── packing.test.ts    # 34 automated unit, property, regression & performance tests
+                └── packing.test.ts    # 44 automated unit, property, regression & performance tests
 ```
 
 ---
@@ -299,7 +299,7 @@ APP_URL="http://localhost:3000"
 | `npm run build` | Builds the production frontend bundle into `dist/` |
 | `npm start` | Runs the production Express server (`node server.ts`) |
 | `npm run lint` | Runs TypeScript type checking (`tsc --noEmit`) |
-| `npm test` | Runs the automated packing engine, fit-realism, airline, persistence, drag-session, and server-guard suite (`40` tests) |
+| `npm test` | Runs the automated packing engine, fit-realism, airline, persistence, drag-session, and server-guard suite (`44` tests) |
 | `npm run clean` | Removes build artifacts (`dist`, `server.js`) |
 
 ---
@@ -312,11 +312,11 @@ Run the test suite with:
 npm test
 ```
 
-The suite (`src/lib/packing/__tests__/packing.test.ts`) verifies **40** test cases across packing geometry, tapered openings, clearance buffers, shape checks, weight limits, airline compliance, trip templates, lock integrity, drag synchronization, persistence validation, server guards, and scale (`50` / `100` / `250` item instances):
+The suite (`src/lib/packing/__tests__/packing.test.ts`) verifies **44** test cases across packing geometry, tapered openings, clearance buffers, shape checks, weight limits, airline compliance, trip templates, lock integrity, drag synchronization, persistence validation, server guards, and scale (`50` / `100` / `250` item instances):
 
-- Exact fit, `0.1 cm` pocket overflow, face-touching clearance, `0.1 cm` overlap, diagonal upright cylinder/capsule vs. cylinder/box refinement, and tapered pocket opening (`topTaperCm`) checks
+- Exact fit, `0.1 cm` pocket overflow, face-touching clearance, `0.1 cm` overlap, diagonal upright cylinder/capsule vs. cylinder/box refinement, and approximate tapered pocket opening (`topTaperCm`) checks
 - Overlapping-pocket reporting, default exclusion (`excludedPocketIds`), cross-pocket collision prevention under `allowInvalidPockets: true`, and `clearanceBufferCm` auto-pack spacing
-- Bag interior envelope overflow, cross-pocket gravity rejection, `findNearestValidPlacement()` collision auto-fix, base-preserving cylinder rotation, and hard fragile-stacking/no-compression rules
+- Bag interior envelope overflow, cross-pocket gravity rejection, tapered-opening and shape-aware gravity drop validation, clearance-aware `findNearestValidPlacement()` with exact obstacle-face/boundary candidates before grid fallback, base-preserving cylinder rotation, and hard fragile-stacking/no-compression rules
 - Authoritative `unpackedInstanceIds` derivation, preset bag × strategy validation matrix, reusable trip templates, airline carry-on compliance (with `bulgeAllowanceCm`), and randomized property tests (standard + rotated mixed shapes)
 - Locked-placement `dimension_mismatch`, `identity_mismatch`, and `duplicate_instance` rejection
 - Bag `maxWeightG` (`invalid`) and `preferredMaxWeightG` (`warning`) checks, multi-quantity extreme loads, and custom `emptyBagCog` overrides
@@ -331,7 +331,9 @@ GitHub Actions (`.github/workflows/ci.yml`) runs `npm install --no-audit --no-fu
 ## Physical Modeling Notes & Limitations
 
 - **Geometrically Valid Under the Model vs. Physically Verified:** A `valid` status confirms the plan satisfies the solver's modeled bounding-box, containment, weight, stacking, and separation constraints. It does **not** guarantee physical fit inside a real soft-sided, curved, or tapered bag—always verify tight clearances physically.
+- **Approximate Tapered Opening (`topTaperCm`):** Pocket taper is modeled as a conservative symmetric narrowing evaluated at the top height of each placed item rather than an exact tapered 3D solid.
 - **Modeled Balance Score:** The balance percentage and empty-bag CoG (defaulting to centered X, 48% height, rear Z bias, with optional per-bag override) are geometric modeling objectives, not validated ergonomic measurements.
-- **Photo Measurements Are Estimates:** Single-camera photos have inherent depth and scale ambiguity. Always review AI-estimated dimensions (marked `Est. XX%`), supply a scale hint when possible, and confirm measurements with a ruler or tape measure before finalizing tight fits.
-- **Axis-Aligned Rigid/Semi-Rigid Envelopes:** Pockets and items are modeled as axis-aligned boxes (with elliptical horizontal refinement for pairs of upright cylinders). Real soft-sided bags can bulge, flex, or deform depending on neighboring items.
+- **Photo Measurements Are Estimates:** Single-camera photos have inherent depth and scale ambiguity. Selecting a scale reference in the photo improves AI estimates but does not guarantee calibrated measurements. Always review AI-estimated dimensions (marked `Est. XX%`) and confirm tight fits with a ruler or tape measure.
+- **Axis-Aligned Rigid/Semi-Rigid Envelopes:** Pockets and items are modeled as axis-aligned boxes (with elliptical horizontal refinement for upright cylinders/capsules against each other and against boxes). Real soft-sided bags can bulge, flex, or deform depending on neighboring items.
+- **3D Screenshots Include Active Labels:** When **Labels** are enabled in the viewport, PNG screenshot captures composite projected item name/weight badges onto the exported image alongside the 3D scene.
 - **Local-Only Persistence:** Workspaces, snapshots, and saved libraries are stored in the browser's `localStorage` without user accounts or cloud sync. Rate limiting is process-local in memory and resets on server restart.

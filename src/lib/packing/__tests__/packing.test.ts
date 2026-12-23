@@ -1329,4 +1329,180 @@ test('all reusable trip templates pack cleanly onto the carry-on preset without 
   }
 });
 
+test('gravity drop rejects items that overflow a pocket approximate tapered opening', () => {
+  const bag = makeBag({
+    pockets: [
+      {
+        id: 'main',
+        name: 'Tapered Top',
+        type: 'main',
+        width: 24,
+        height: 30,
+        depth: 16,
+        topTaperCm: 8, // narrows to 16 x 8 at top
+        offsetX: 0,
+        offsetY: 1,
+        offsetZ: 0,
+        color: '#3B82F6',
+        accessPriority: 4,
+      },
+    ],
+  });
+  const tallWide = makeItem({ id: 'tw', width: 22, height: 28, depth: 10 });
+  const floating: PlacedItem = {
+    instanceId: 'tw',
+    itemId: 'tw',
+    copyIndex: 1,
+    pocketId: 'main',
+    position: { x: 0, y: 16, z: 0 },
+    size: { x: 22, y: 28, z: 10 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 1,
+    locked: false,
+    compressed: false,
+  };
+  const dropped = dropItemToSurfaceDetailed(floating, [floating], bag, new Map([[tallWide.id, tallWide]]));
+  assert.equal(dropped.valid, false);
+  assert.match(dropped.reason ?? '', /tapered opening/i);
+});
+
+test('gravity drop uses shape-aware collision for upright cylinder near box corner', () => {
+  const bag = makeBag();
+  const boxItem = makeItem({ id: 'box', name: 'Box', shape: 'box', width: 10, height: 12, depth: 10 });
+  const cylItem = makeItem({
+    id: 'cyl',
+    name: 'Bottle',
+    shape: 'cylinder',
+    width: 8,
+    height: 18,
+    depth: 8,
+  });
+  const pBox: PlacedItem = {
+    instanceId: 'box',
+    itemId: 'box',
+    copyIndex: 1,
+    pocketId: 'main',
+    position: { x: -5, y: 7, z: -4 }, // occupies x=[-10..0], z=[-9..1]
+    size: { x: 10, y: 12, z: 10 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 1,
+    locked: true,
+    compressed: false,
+  };
+  // Cylinder (r=4) centered at (3.5, 4.5): x in [-0.5..7.5], z in [0.5..8.5] inside pocket [-15..15] x [-9..9].
+  // AABBs overlap on [-0.5..0] x [0.5..1], yet center-to-corner distance is hypot(3.5, 3.5) = 4.95 > 4!
+  const pCyl: PlacedItem = {
+    instanceId: 'cyl',
+    itemId: 'cyl',
+    copyIndex: 1,
+    pocketId: 'main',
+    position: { x: 3.5, y: 25, z: 4.5 },
+    size: { x: 8, y: 18, z: 8 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 2,
+    locked: false,
+    compressed: false,
+  };
+  const map = new Map([
+    [boxItem.id, boxItem],
+    [cylItem.id, cylItem],
+  ]);
+  const dropped = dropItemToSurfaceDetailed(pCyl, [pBox, pCyl], bag, map);
+  assert.equal(dropped.valid, true);
+  assert.equal(dropped.placement.position.y, 10); // clears box corner and settles on pocket floor (minY=1 + halfY=9)
+});
+
+test('findNearestValidPlacement enforces configured clearanceBufferCm', () => {
+  const bag = makeBag({ clearanceBufferCm: 0.8 });
+  const a = makeItem({ id: 'a', width: 10, height: 10, depth: 10 });
+  const b = makeItem({ id: 'b', width: 10, height: 10, depth: 10 });
+  const pA: PlacedItem = {
+    instanceId: 'a',
+    itemId: 'a',
+    copyIndex: 1,
+    pocketId: 'main',
+    position: { x: -8, y: 6, z: 0 },
+    size: { x: 10, y: 10, z: 10 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 1,
+    locked: true,
+    compressed: false,
+  };
+  const pBTooClose: PlacedItem = {
+    ...pA,
+    instanceId: 'b',
+    itemId: 'b',
+    position: { x: 2.2, y: 6, z: 0 }, // gap is 0.2 cm < required 0.8 cm
+    locked: false,
+  };
+  const map = new Map([
+    [a.id, a],
+    [b.id, b],
+  ]);
+  const fixed = findNearestValidPlacement(pBTooClose, [pA, pBTooClose], bag, map);
+  assert.equal(fixed.valid, true);
+  const dx = Math.max(0, Math.abs(pA.position.x - fixed.placement.position.x) - 10);
+  const dy = Math.max(0, Math.abs(pA.position.y - fixed.placement.position.y) - 10);
+  const dz = Math.max(0, Math.abs(pA.position.z - fixed.placement.position.z) - 10);
+  const gap = Math.hypot(dx, dy, dz);
+  assert.ok(gap >= 0.79, `Expected >= 0.8 cm clearance gap, got ${gap}`);
+});
+
+test('findNearestValidPlacement locates narrow exact-face slot missed by a 1.5 cm grid', () => {
+  // Pocket width 20.6 cm (x in [-10.3, 10.3]), box A width 10.1 cm flush left [-10.3, -0.2],
+  // box B width 10.1 cm fits ONLY in [0.1, 10.2] (center x ~5.15..5.25), narrower than 1.5 cm step tolerance.
+  const bag = makeBag({
+    width: 24,
+    height: 14,
+    depth: 14,
+    pockets: [
+      {
+        id: 'main',
+        name: 'Tight Slot',
+        type: 'main',
+        width: 20.4,
+        height: 10.4,
+        depth: 10.4,
+        offsetX: 0,
+        offsetY: 1,
+        offsetZ: 0,
+        color: '#3B82F6',
+        accessPriority: 4,
+      },
+    ],
+  });
+  const a = makeItem({ id: 'a', width: 10.1, height: 10.1, depth: 10.1 });
+  const b = makeItem({ id: 'b', width: 10.1, height: 10.1, depth: 10.1 });
+  const pA: PlacedItem = {
+    instanceId: 'a',
+    itemId: 'a',
+    copyIndex: 1,
+    pocketId: 'main',
+    position: { x: -5.15, y: 6.2, z: 0 }, // [-10.2, -0.1]
+    size: { x: 10.1, y: 10.1, z: 10.1 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 1,
+    locked: true,
+    compressed: false,
+  };
+  const pBOverlapping: PlacedItem = {
+    ...pA,
+    instanceId: 'b',
+    itemId: 'b',
+    position: { x: 0, y: 6.2, z: 0 },
+    locked: false,
+  };
+  const map = new Map([
+    [a.id, a],
+    [b.id, b],
+  ]);
+  // Verify exact face slot succeeds: only ~0.3 cm horizontal slack in X!
+  const fixed = findNearestValidPlacement(pBOverlapping, [pA, pBOverlapping], bag, map);
+  assert.equal(fixed.valid, true);
+  const after = detectCollisions([pA, fixed.placement], bag, map);
+  assert.equal(after.pairs.length, 0);
+  assert.equal(after.boundaries.length, 0);
+});
+
+
 

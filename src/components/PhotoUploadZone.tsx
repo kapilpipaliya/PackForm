@@ -14,7 +14,7 @@ interface PhotoUploadZoneProps {
 }
 
 const SCALE_REFERENCES = [
-  { id: '', label: 'No scale reference' },
+  { id: '', label: 'Scale reference in photo (optional)' },
   { id: 'credit-card', label: 'Credit card (8.56 × 5.4 cm)', hint: 'Scale ref: standard credit card (8.56 x 5.4 cm) visible.' },
   { id: 'phone', label: 'Smartphone (~15 cm)', hint: 'Scale ref: standard smartphone (~15 x 7.2 cm) visible.' },
   { id: 'a4', label: 'A4 paper (29.7 × 21 cm)', hint: 'Scale ref: A4 sheet (29.7 x 21 cm) visible.' },
@@ -105,7 +105,7 @@ export const PhotoUploadZone: React.FC<PhotoUploadZoneProps> = ({
           value={scaleRef}
           onChange={(e) => setScaleRef(e.target.value)}
           disabled={busy}
-          aria-label="Scale calibration reference object"
+          aria-label="Scale reference in photo"
           className="mt-2.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 focus:outline-none focus:border-[#EA580C]"
         >
           {SCALE_REFERENCES.map((ref) => (
@@ -114,6 +114,9 @@ export const PhotoUploadZone: React.FC<PhotoUploadZoneProps> = ({
             </option>
           ))}
         </select>
+        <p className="mt-1 text-[10px] text-slate-400 leading-snug">
+          Improves AI estimates; does not guarantee calibrated measurements.
+        </p>
 
         {hintPlaceholder && (
           <input
