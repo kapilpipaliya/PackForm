@@ -345,7 +345,9 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
               {metrics.cogCm.z.toFixed(1)} cm
             </div>
             <p className="text-[11px] text-slate-500 leading-snug">
-              Approximated empty-bag mass center (center-back, 48% height) plus placed cargo.
+              {bag.emptyBagCog
+                ? 'Custom empty-bag CoG plus placed cargo (modeled objective, not ergonomic measurement).'
+                : 'Approximated empty-bag mass center (center-back, 48% height) plus cargo — modeled score, not ergonomic measurement.'}
             </p>
           </div>
         </div>
@@ -399,9 +401,14 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
           </span>
         </div>
         {collisions.totalIssues === 0 ? (
-          <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
-            <CheckCircle2 className="w-4 h-4 shrink-0" />
-            <span>Zero overlaps; pockets, envelope, and fragile rules pass.</span>
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>Geometrically valid under the model; pockets, envelope, and rules pass.</span>
+            </div>
+            <p className="text-[10px] text-slate-500 leading-snug">
+              Model uses bounding boxes (refined for upright cylinders); confirm tight fits physically in the real bag.
+            </p>
           </div>
         ) : (
           <div className="space-y-1.5">

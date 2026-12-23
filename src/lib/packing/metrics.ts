@@ -11,13 +11,21 @@ import { expandItemInstances, round2 } from './geometry';
 
 /**
  * Estimates the empty bag's own center of mass in bag-world cm coordinates.
- * Slight negative Z bias represents padded back panel, harness, and frame sheet mass.
+ * Uses user-supplied `bag.emptyBagCog` normalized coordinates when provided;
+ * otherwise falls back to modeled defaults (centered X, 48% height, slight rear Z bias).
  */
 export function getEmptyBagCenterOfMass(bag: BagSpec): Vec3 {
+  const custom = bag.emptyBagCog;
+  const nx =
+    custom && Number.isFinite(custom.x) ? Math.max(-1, Math.min(1, custom.x)) : 0;
+  const ny =
+    custom && Number.isFinite(custom.y) ? Math.max(0, Math.min(1, custom.y)) : 0.48;
+  const nz =
+    custom && Number.isFinite(custom.z) ? Math.max(-1, Math.min(1, custom.z)) : -0.36;
   return {
-    x: 0,
-    y: round2(bag.height * 0.48),
-    z: round2(-bag.depth * 0.18),
+    x: round2(nx * (bag.width / 2)),
+    y: round2(ny * bag.height),
+    z: round2(nz * (bag.depth / 2)),
   };
 }
 

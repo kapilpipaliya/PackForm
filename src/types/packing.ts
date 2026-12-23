@@ -70,6 +70,12 @@ export interface BagSpec {
   maxWeightG: number;
   /** Optional user-defined preferred carry weight target in grams (warning threshold) */
   preferredMaxWeightG?: number;
+  /**
+   * Optional normalized empty-bag center of mass override:
+   * x in [-1, 1] (left to right), y in [0, 1] (bottom to top), z in [-1, 1] (back to front).
+   * When omitted, modeled defaults (x: 0, y: 0.48, z: -0.36) are used.
+   */
+  emptyBagCog?: Vec3;
   shellColor: string;
   accentColor: string;
   photoUrl?: string;

@@ -11,6 +11,7 @@ import {
   detectCollisions,
   dropItemToSurfaceDetailed,
   getEffectiveSize,
+  getEmptyBagCenterOfMass,
   placementsActuallyOverlap,
   rotatePlacement90,
   run3DBinPacking,
@@ -23,7 +24,12 @@ import {
   finishDragTransaction,
   type DragHistoryState,
 } from '../../dragSession.ts';
-import { createConcurrencyGuard, resolveTrustedClientIp } from '../../serverGuards.ts';
+import {
+  createConcurrencyGuard,
+  createRateLimiter,
+  resolveTrustedClientIp,
+} from '../../serverGuards.ts';
+import { parseWorkspaceSnapshot } from '../../workspaceStorage.ts';
 
 function makeBag(overrides: Partial<BagSpec> = {}): BagSpec {
   return {
@@ -936,3 +942,253 @@ test('resolveTrustedClientIp respects bounded proxy hops and ignores spoofed hea
     '10.0.0.1'
   );
 });
+
+test('custom emptyBagCog shifts modeled empty-bag and global center of mass', () => {
+  const defaultBag = makeBag({ width: 30, height: 50, depth: 20, emptyWeightG: 2000 });
+  assert.deepEqual(getEmptyBagCenterOfMass(defaultBag), { x: 0, y: 24, z: -3.6 });
+
+  const customBag = makeBag({
+    width: 30,
+    height: 50,
+    depth: 20,
+    emptyWeightG: 2000,
+    emptyBagCog: { x: 0.4, y: 0.3, z: -0.6 },
+  });
+  assert.deepEqual(getEmptyBagCenterOfMass(customBag), { x: 6, y: 15, z: -6 });
+  const m = computeMetrics(customBag, [], []);
+  assert.deepEqual(m.cogCm, { x: 6, y: 15, z: -6 });
+});
+
+test('randomized rotated mixed-shape items pack without overlaps or boundary violations', () => {
+  let seed = 1337;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0xffffffff;
+  };
+  const shapes = ['box', 'cylinder', 'capsule', 'flat'] as const;
+  const bag = BAG_PRESETS[0];
+
+  for (let trial = 0; trial < 15; trial++) {
+    const items: GearItem[] = Array.from({ length: 8 }, (_, idx) => {
+      const shape = shapes[(trial + idx) % shapes.length];
+      return makeItem({
+        id: `rot_${trial}_${idx}`,
+        shape,
+        width: 5 + Math.round(rand() * 14),
+        height: shape === 'flat' ? 2 + Math.round(rand() * 3) : 6 + Math.round(rand() * 14),
+        depth: 4 + Math.round(rand() * 10),
+        allowRotation: true,
+        keepUpright: false,
+        fragile: rand() < 0.2,
+      });
+    });
+    const res = run3DBinPacking(bag, items, { strategy: 'volume', applyCompression: true });
+    assert.equal(res.collisions.pairs.length, 0);
+    assert.equal(res.collisions.boundaries.length, 0);
+    assert.equal(res.collisions.fragileViolations.length, 0);
+  }
+});
+
+test('multi-quantity cargo and extreme loads enforce maxWeightG and preferredMaxWeightG', () => {
+  const bag = makeBag({
+    emptyWeightG: 1000,
+    maxWeightG: 10000,
+    preferredMaxWeightG: 6000,
+    width: 40,
+    height: 40,
+    depth: 30,
+    pockets: [
+      {
+        id: 'main',
+        name: 'Main',
+        type: 'main',
+        width: 36,
+        height: 36,
+        depth: 26,
+        offsetX: 0,
+        offsetY: 1,
+        offsetZ: 0,
+        color: '#3B82F6',
+        accessPriority: 4,
+      },
+    ],
+  });
+  const heavyBlocks = makeItem({
+    id: 'plate',
+    width: 8,
+    height: 8,
+    depth: 8,
+    weightG: 3000,
+    quantity: 4, // 12 kg cargo + 1 kg bag = 13 kg > 10 kg max
+  });
+  const res = run3DBinPacking(bag, [heavyBlocks], { strategy: 'weight', applyCompression: false });
+  assert.equal(res.placements.length, 4);
+  assert.equal(res.validationStatus, 'invalid');
+  assert.equal(res.collisions.weightLimitViolation?.kind, 'max_weight');
+  assert.equal(res.collisions.weightLimitViolation?.overByG, 3000);
+});
+
+test('proxy IP parsing handles direct access, multiple proxies, and malformed headers', () => {
+  assert.equal(
+    resolveTrustedClientIp({ remoteAddress: '127.0.0.1', xForwardedFor: undefined, trustProxyHops: 1 }),
+    '127.0.0.1'
+  );
+  assert.equal(
+    resolveTrustedClientIp({
+      remoteAddress: '10.0.0.1',
+      xForwardedFor: ' , not-an-ip , 203.0.113.9',
+      trustProxyHops: 2,
+    }),
+    '10.0.0.1'
+  );
+  assert.equal(
+    resolveTrustedClientIp({
+      remoteAddress: '10.0.0.1',
+      xForwardedFor: ['1.1.1.1', '198.51.100.7, 198.51.100.8'],
+      trustProxyHops: 2,
+    }),
+    '198.51.100.7'
+  );
+});
+
+test('rate limiter bounds high-cardinality IP keys and resets on fresh instance', () => {
+  const limiter = createRateLimiter({ windowMs: 60_000, maxRequests: 2, maxBuckets: 20 });
+  const t0 = 1_000_000;
+  for (let i = 0; i < 100; i++) {
+    assert.equal(limiter.allow(`203.0.113.${i}`, t0), true);
+  }
+  assert.ok(limiter.getBucketCount() <= 20);
+
+  // Per-IP cap enforced for a recently seen IP
+  assert.equal(limiter.allow('203.0.113.99', t0 + 100), true);
+  assert.equal(limiter.allow('203.0.113.99', t0 + 200), false);
+
+  // Fresh instance simulates process restart (in-memory state cleared)
+  const restarted = createRateLimiter({ windowMs: 60_000, maxRequests: 2, maxBuckets: 20 });
+  assert.equal(restarted.allow('203.0.113.99', t0 + 200), true);
+});
+
+test('repeated timeouts keep guard full and rejected model promises release slots', async () => {
+  const guard = createConcurrencyGuard(2);
+  const rel1 = guard.tryAcquire();
+  const rel2 = guard.tryAcquire();
+  assert.ok(rel1 && rel2);
+  assert.equal(guard.tryAcquire(), null);
+
+  let rejectFirst!: (err: Error) => void;
+  let resolveSecond!: () => void;
+  const p1 = new Promise<void>((_, rej) => {
+    rejectFirst = rej;
+  });
+  const p2 = new Promise<void>((res) => {
+    resolveSecond = res;
+  });
+  p1.catch(() => {}).finally(rel1);
+  p2.finally(rel2);
+
+  // Simulate both callers timing out
+  await assert.rejects(
+    Promise.race([p1, new Promise<void>((_, rej) => setTimeout(() => rej(new Error('timeout')), 5))]),
+    /timeout/
+  );
+  await assert.rejects(
+    Promise.race([p2, new Promise<void>((_, rej) => setTimeout(() => rej(new Error('timeout')), 5))]),
+    /timeout/
+  );
+  assert.equal(guard.getInFlight(), 2);
+  assert.equal(guard.tryAcquire(), null);
+
+  // One rejects, one resolves -> both slots cleanly released
+  rejectFirst(new Error('upstream failed'));
+  resolveSecond();
+  await Promise.allSettled([p1, p2]);
+  await Promise.resolve();
+  assert.equal(guard.getInFlight(), 0);
+});
+
+test('parseWorkspaceSnapshot rejects corrupt or outdated localStorage payloads safely', () => {
+  assert.equal(parseWorkspaceSnapshot(null), null);
+  assert.equal(parseWorkspaceSnapshot('{not valid json'), null);
+  assert.equal(parseWorkspaceSnapshot(JSON.stringify({ version: 0, bag: {} })), null);
+  assert.equal(
+    parseWorkspaceSnapshot(
+      JSON.stringify({
+        bag: { ...makeBag(), pockets: [{ id: 'bad' }] },
+        items: [],
+      })
+    ),
+    null
+  );
+  const validRaw = JSON.stringify({
+    bag: makeBag(),
+    items: [makeItem({ id: 'a' }), makeItem({ id: 'b' })],
+    placements: [
+      {
+        instanceId: 'a',
+        itemId: 'a',
+        copyIndex: 1,
+        pocketId: 'main',
+        position: { x: 0, y: 6, z: 0 },
+        size: { x: 10, y: 10, z: 10 },
+        rotationDeg: { x: 0, y: 0, z: 0 },
+        packOrder: 1,
+        locked: false,
+        compressed: false,
+      },
+    ],
+    strategy: 'weight',
+    applyCompression: false,
+    snapshots: [],
+  });
+  const parsed = parseWorkspaceSnapshot(validRaw);
+  assert.ok(parsed);
+  assert.equal(parsed.strategy, 'weight');
+  assert.deepEqual(parsed.unpackedInstanceIds, ['b']);
+});
+
+test('performance smoke test: 50, 100, and 250 item instances run cleanly without overlaps', () => {
+  const bag = makeBag({
+    width: 60,
+    height: 60,
+    depth: 50,
+    maxWeightG: 50000,
+    pockets: [
+      {
+        id: 'main',
+        name: 'Cargo Bay',
+        type: 'main',
+        width: 56,
+        height: 56,
+        depth: 46,
+        offsetX: 0,
+        offsetY: 1,
+        offsetZ: 0,
+        color: '#3B82F6',
+        accessPriority: 4,
+      },
+    ],
+  });
+
+  for (const count of [50, 100, 250]) {
+    // Expand across multiple GearItem entries (each quantity <= 10)
+    const items: GearItem[] = Array.from({ length: Math.ceil(count / 10) }, (_, idx) =>
+      makeItem({
+        id: `perf_${count}_${idx}`,
+        width: 6,
+        height: 5,
+        depth: 5,
+        weightG: 100,
+        quantity: Math.min(10, count - idx * 10),
+      })
+    );
+    const start = performance.now();
+    const res = run3DBinPacking(bag, items, { strategy: 'volume', applyCompression: false });
+    const elapsedMs = performance.now() - start;
+
+    assert.equal(res.collisions.pairs.length, 0, `${count} instances produced overlaps`);
+    assert.equal(res.collisions.boundaries.length, 0, `${count} instances overflowed bounds`);
+    assert.equal(res.metrics.totalItemsCount, count);
+    assert.ok(elapsedMs < 15_000, `${count} instances took too long: ${elapsedMs.toFixed(1)} ms`);
+  }
+});
+

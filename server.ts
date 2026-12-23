@@ -4,7 +4,11 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
-import { createConcurrencyGuard, resolveTrustedClientIp } from './src/lib/serverGuards.ts';
+import {
+  createConcurrencyGuard,
+  createRateLimiter,
+  resolveTrustedClientIp,
+} from './src/lib/serverGuards.ts';
 
 dotenv.config();
 
@@ -29,28 +33,12 @@ const TRUST_PROXY_HOPS =
     ? Math.floor(Number(process.env.TRUST_PROXY_HOPS))
     : 1;
 
-const rateBuckets = new Map<string, number[]>();
+const rateLimiter = createRateLimiter({
+  windowMs: RATE_WINDOW_MS,
+  maxRequests: RATE_LIMIT_MAX,
+  maxBuckets: 1000,
+});
 const concurrencyGuard = createConcurrencyGuard(MAX_CONCURRENT_REQUESTS);
-
-function checkRateLimit(clientKey: string): boolean {
-  const now = Date.now();
-  const prev = rateBuckets.get(clientKey) ?? [];
-  const active = prev.filter((ts) => now - ts < RATE_WINDOW_MS);
-  if (active.length >= RATE_LIMIT_MAX) {
-    rateBuckets.set(clientKey, active);
-    return false;
-  }
-  active.push(now);
-  rateBuckets.set(clientKey, active);
-  if (rateBuckets.size > 500) {
-    for (const [k, list] of rateBuckets.entries()) {
-      const kept = list.filter((ts) => now - ts < RATE_WINDOW_MS);
-      if (kept.length === 0) rateBuckets.delete(k);
-      else rateBuckets.set(k, kept);
-    }
-  }
-  return true;
-}
 
 const ALLOWED_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 const ALLOWED_BAG_STYLES = new Set(['backpack', 'carryon', 'duffel', 'sling']);
@@ -327,7 +315,7 @@ async function createApp() {
       xForwardedFor: req.headers['x-forwarded-for'],
       trustProxyHops: TRUST_PROXY_HOPS,
     });
-    if (!checkRateLimit(clientIp)) {
+    if (!rateLimiter.allow(clientIp)) {
       return res.status(429).json({
         error: 'Too many photo scans in a short period. Please wait a few minutes and try again.',
       });

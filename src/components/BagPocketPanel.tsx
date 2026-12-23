@@ -446,6 +446,76 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
             />
           </label>
         </div>
+
+        <div className="pt-1 space-y-1">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] text-slate-500">
+              Empty-bag CoG (modeled, normalized)
+            </span>
+            {bag.emptyBagCog && (
+              <button
+                type="button"
+                onClick={() => onUpdateBag({ ...bag, emptyBagCog: undefined })}
+                className="text-[10px] font-medium text-[#EA580C] hover:text-[#C2410C]"
+              >
+                Reset auto
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-3 gap-1.5">
+            <DimensionField
+              label="X (-1..1)"
+              value={bag.emptyBagCog?.x ?? 0}
+              min={-1}
+              max={1}
+              step={0.05}
+              onChange={(x) =>
+                onUpdateBag({
+                  ...bag,
+                  emptyBagCog: {
+                    x,
+                    y: bag.emptyBagCog?.y ?? 0.48,
+                    z: bag.emptyBagCog?.z ?? -0.36,
+                  },
+                })
+              }
+            />
+            <DimensionField
+              label="Y (0..1)"
+              value={bag.emptyBagCog?.y ?? 0.48}
+              min={0}
+              max={1}
+              step={0.05}
+              onChange={(y) =>
+                onUpdateBag({
+                  ...bag,
+                  emptyBagCog: {
+                    x: bag.emptyBagCog?.x ?? 0,
+                    y,
+                    z: bag.emptyBagCog?.z ?? -0.36,
+                  },
+                })
+              }
+            />
+            <DimensionField
+              label="Z (-1..1)"
+              value={bag.emptyBagCog?.z ?? -0.36}
+              min={-1}
+              max={1}
+              step={0.05}
+              onChange={(z) =>
+                onUpdateBag({
+                  ...bag,
+                  emptyBagCog: {
+                    x: bag.emptyBagCog?.x ?? 0,
+                    y: bag.emptyBagCog?.y ?? 0.48,
+                    z,
+                  },
+                })
+              }
+            />
+          </div>
+        </div>
       </section>
 
       {/* Pockets list & photo upload */}

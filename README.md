@@ -120,7 +120,7 @@ The packing engine lives under `src/lib/packing/` (re-exported via `src/lib/binP
   - Adds a separation penalty (`+650`) when a liquid would sit within `1.5 cm` of electronics or camera gear in the same pocket, and lowers liquid affinity for `laptop` compartments.
   - Adds an overhang penalty (`+420`) for elevated items with less than `45%` bottom support area.
 - **Gravity Settling (`gravity.ts`):** Drops items onto the pocket floor or onto same-pocket items directly underneath (`dropItemToSurfaceDetailed`), validating containment and global cross-pocket collision before accepting the drop.
-- **Authoritative Metrics (`metrics.ts`):** Always derives `unpackedInstanceIds` directly from the expanded manifest vs. active placements, and reports total/per-pocket capacity, utilization percentage, cargo weight, approximated empty-bag + cargo **Modeled balance**, cargo-only CoG, runtime (`ms`), and validation status.
+- **Authoritative Metrics (`metrics.ts`):** Always derives `unpackedInstanceIds` directly from the expanded manifest vs. active placements, and reports total/per-pocket capacity, utilization percentage, cargo weight, **Modeled balance** (using optional custom `emptyBagCog` or default center-back/48% height estimate plus cargo), cargo-only CoG, runtime (`ms`), and validation status.
 - **On-Demand Strategy Comparison:** The **Packer** tab computes and caches a side-by-side comparison across **Volume**, **Weight**, and **Access** on demand (fit count, volume %, balance %, validation check) instead of re-running 12 solver passes on unrelated edits or while dragging. Click any row to apply that strategy immediately.
 
 ---
@@ -182,6 +182,7 @@ The **Manifest** tab turns your 3D packing arrangement into an actionable packin
 - **Browser Storage Keys:**
   - `packform_studio_v1`: Debounced workspace state (active bag, gear items, placements, unpacked IDs, strategy, compression toggle, and saved plan snapshots). Recomputes `unpackedInstanceIds` authoritatively on load.
   - `packform_library_v1`: Local bag library (up to 20 saved bags) and gear item library (up to 60 saved items).
+- **Strict Workspace Validation (`src/lib/workspaceStorage.ts`):** `parseWorkspaceSnapshot()` validates JSON structure, positive numeric dimensions, pockets, items, placements, and snapshots before hydrating state—safely falling back to calibrated presets if browser storage is corrupt or outdated.
 - Storage quota errors (for example, from multiple large inline photos) are safely ignored without crashing the app.
 
 ---
@@ -208,7 +209,7 @@ The Express server (`server.ts`) serves both the API routes and the frontend (mo
 
 ### Server-Side Hardening
 
-- **Sliding-Window Rate Limiting:** `20` requests per `10 minutes` per client IP (`429`), using bounded-hop `X-Forwarded-For` extraction (`TRUST_PROXY_HOPS`, default `1`; set `0` to disable proxy trust) so spoofed leading headers are ignored.
+- **Sliding-Window Rate Limiting:** `20` requests per `10 minutes` per client IP (`429`), using `createRateLimiter()` (expired-bucket pruning + `1,000`-key memory cap; single-node in-memory state clears on restart) and bounded-hop `X-Forwarded-For` extraction (`TRUST_PROXY_HOPS`, default `1`; set `0` to disable proxy trust) that rejects malformed header tokens and spoofed leading entries.
 - **Settlement-Bound Concurrency Guard:** Max `4` simultaneous in-flight vision requests (`503`). Slots remain occupied after a `25 s` caller timeout until the underlying Gemini request promise actually settles.
 - **Magic-Byte Image Validation:** Inspects file signatures directly (`JPEG`, `PNG`, `WebP`, `GIF`), enforces payload size limits (`< 7.5 MB` / `10.5M` base64 chars), and rejects empty or mismatched payloads (`400`).
 - **Timeout Guard:** `25 s` model timeout (`504`).
@@ -257,18 +258,19 @@ The Express server (`server.ts`) serves both the API routes and the frontend (mo
         ├── dragSession.ts             # Synchronous drag & undo/redo transaction helpers
         ├── imageUtils.ts              # Client photo resizing & /api/analyze-photo wrapper
         ├── library.ts                 # localStorage bag & gear measurement library helpers
-        ├── serverGuards.ts            # Settlement-bound concurrency limiter & bounded-hop IP parser
+        ├── serverGuards.ts            # Settlement-bound concurrency limiter, bounded rate limiter & IP parser
+        ├── workspaceStorage.ts        # Strict browser-storage snapshot validator & fallback helper
         └── packing/
             ├── geometry.ts            # Bounds, AABB helpers, compression, gap distance, cylinder refinement
             ├── orientations.ts        # Extrinsic XYZ rotation extents & 90° rotation helper
             ├── pocketValidation.ts    # Bag interior envelope & pairwise pocket overlap checks
             ├── collision.ts           # Global collision, lock identity/dup validation, weight/fragile/hazard checks
             ├── gravity.ts             # Same-pocket surface gravity drop with post-drop validation
-            ├── metrics.ts             # Modeled global CoG, utilization, unpacked derivation & pocket load
+            ├── metrics.ts             # Modeled global CoG (with custom emptyBagCog), utilization & pocket load
             ├── solver.ts              # Multi-start solver, shared candidate evaluator, relocation & comparison
             ├── export.ts              # Markdown & CSV packing instruction builders
             └── __tests__/
-                └── packing.test.ts    # 26 automated unit, property & regression tests
+                └── packing.test.ts    # 34 automated unit, property, regression & performance tests
 ```
 
 ---
@@ -297,7 +299,7 @@ APP_URL="http://localhost:3000"
 | `npm run build` | Builds the production frontend bundle into `dist/` |
 | `npm start` | Runs the production Express server (`node server.ts`) |
 | `npm run lint` | Runs TypeScript type checking (`tsc --noEmit`) |
-| `npm test` | Runs the automated packing engine, drag-session, and server-guard test suite (`26` tests) |
+| `npm test` | Runs the automated packing engine, persistence, drag-session, and server-guard test suite (`34` tests) |
 | `npm run clean` | Removes build artifacts (`dist`, `server.js`) |
 
 ---
@@ -310,39 +312,26 @@ Run the test suite with:
 npm test
 ```
 
-The suite (`src/lib/packing/__tests__/packing.test.ts`) verifies **26** test cases:
+The suite (`src/lib/packing/__tests__/packing.test.ts`) verifies **34** test cases across packing geometry, weight limits, lock integrity, drag synchronization, persistence validation, server guards, and scale (`50` / `100` / `250` item instances):
 
-1. Exact fit inside pocket passes with zero violations
-2. Pocket boundary overflow (`0.1 cm`) is flagged
-3. Face-touching items produce zero false-positive collisions
-4. True overlap (`0.1 cm`) produces a collision
-5. Overlapping pockets are flagged, excluded from default auto-packing (`excludedPocketIds`), and prevented from cross-pocket collisions when `allowInvalidPockets: true`
-6. Internal pocket overflowing the bag interior envelope is flagged
-7. Locked item whose dimensions changed is rejected as `dimension_mismatch` instead of trusted
-8. Gravity drop rejects cross-pocket support and collisions
-9. Rotating a cylinder bottle updates its true base-preserving AABB extents
-10. Fragile items are never compressed and heavy items cannot stack on them
-11. Metrics authoritatively derive `unpackedInstanceIds` even when omitted from saved state
-12. All 3 preset bags × all 3 strategies pass pocket geometry and yield `valid` status (zero errors/warnings)
-13. Randomized property test (25 trials): solver never emits overlapping, out-of-bounds, or fragile-violating items
-14. Elevated overhang (`< 45%` bottom support) triggers a stability warning and populates `unstableIds`
-15. Liquid within `1.5 cm` of electronics/camera in the same pocket warns; separate pockets stay clean
-16. Upright cylinder diagonal corner overlap refinement avoids false-positive collisions
-17. `compareStrategies()` returns all 3 modes with `valid` statuses and 13/13 packed items on the default preset
-18. `buildPackingMarkdown()` and `buildPackingCsv()` export headers, step order, flags, CSV quoting, and unpacked items
-19. Locked placement with mismatched `itemId` or `copyIndex` is rejected as `identity_mismatch`
-20. Duplicate locked placements with identical `instanceId` are rejected as `duplicate_instance` even when non-overlapping
-21. Bag `maxWeightG` marks `invalid` and optional `preferredMaxWeightG` marks `warning`
-22. Relocation refinement uses shared bottom-support scoring and avoids unstable overhangs
-23. Overflowing pockets are excluded from automatic packing by default while valid disjoint pockets remain packed
-24. Synchronous drag-session helpers preserve the final move and keep the exact pre-drag undo snapshot
-25. Concurrency guard holds a timed-out slot until the underlying async promise settles and releases idempotently
-26. `resolveTrustedClientIp()` respects bounded `TRUST_PROXY_HOPS` and ignores spoofed leading `X-Forwarded-For` entries
+- Exact fit, `0.1 cm` pocket overflow, face-touching clearance, `0.1 cm` overlap, and diagonal upright cylinder refinement
+- Overlapping-pocket reporting, default exclusion (`excludedPocketIds`), and cross-pocket collision prevention under `allowInvalidPockets: true`
+- Bag interior envelope overflow, cross-pocket gravity rejection, base-preserving cylinder rotation, and hard fragile-stacking/no-compression rules
+- Authoritative `unpackedInstanceIds` derivation, preset bag × strategy validation matrix, and randomized property tests (standard + rotated mixed shapes)
+- Locked-placement `dimension_mismatch`, `identity_mismatch`, and `duplicate_instance` rejection
+- Bag `maxWeightG` (`invalid`) and `preferredMaxWeightG` (`warning`) checks, multi-quantity extreme loads, and custom `emptyBagCog` overrides
+- Shared relocation support scoring, `< 45%` overhang warnings, liquid-near-electronics hazards, `compareStrategies()`, and Markdown/CSV exports
+- Synchronous drag/undo transactions, corrupt/outdated `localStorage` snapshot rejection, settlement-bound concurrency guard (including repeated timeouts and rejected promises), bounded-cardinality rate limiting + fresh-instance reset, and bounded-hop/malformed `X-Forwarded-For` IP parsing
+- Scale smoke test across `50`, `100`, and `250` item instances confirming zero overlaps and zero boundary violations
+
+GitHub Actions (`.github/workflows/ci.yml`) runs `npm install --no-audit --no-fund`, `npm run lint`, `npm test`, and `npm run build` on Node.js 22 (matching the repository's `bun.lock` layout without requiring a `package-lock.json`).
 
 ---
 
 ## Physical Modeling Notes & Limitations
 
+- **Geometrically Valid Under the Model vs. Physically Verified:** A `valid` status confirms the plan satisfies the solver's modeled bounding-box, containment, weight, stacking, and separation constraints. It does **not** guarantee physical fit inside a real soft-sided, curved, or tapered bag—always verify tight clearances physically.
+- **Modeled Balance Score:** The balance percentage and empty-bag CoG (defaulting to centered X, 48% height, rear Z bias, with optional per-bag override) are geometric modeling objectives, not validated ergonomic measurements.
 - **Photo Measurements Are Estimates:** Single-camera photos have inherent depth and scale ambiguity. Always review AI-estimated dimensions (marked `Est. XX%`), supply a scale hint when possible, and confirm measurements with a ruler or tape measure before finalizing tight fits.
-- **Axis-Aligned Rigid/Semi-Rigid Envelopes:** Pockets and items are modeled as axis-aligned boxes (with elliptical horizontal refinement for pairs of upright cylinders). Real soft-sided bags can bulge, flex, or taper along curved seams.
-- **Local-Only Persistence:** Workspaces, snapshots, and saved libraries are currently stored in the browser's `localStorage` without user accounts or cloud sync.
+- **Axis-Aligned Rigid/Semi-Rigid Envelopes:** Pockets and items are modeled as axis-aligned boxes (with elliptical horizontal refinement for pairs of upright cylinders). Real soft-sided bags can bulge, flex, or deform depending on neighboring items.
+- **Local-Only Persistence:** Workspaces, snapshots, and saved libraries are stored in the browser's `localStorage` without user accounts or cloud sync. Rate limiting is process-local in memory and resets on server restart.

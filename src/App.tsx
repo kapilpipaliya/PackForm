@@ -37,6 +37,7 @@ import {
   upsertLibraryBag,
   upsertLibraryItem,
 } from './lib/library';
+import { parseWorkspaceSnapshot } from './lib/workspaceStorage';
 import type {
   BagSpec,
   GearItem,
@@ -77,28 +78,24 @@ function computeUnpackedFromState(items: GearItem[], placements: PlacedItem[]): 
 
 function loadInitialState(): SavedState & { unpackedInstanceIds: string[] } {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<SavedState>;
-      if (parsed.bag && Array.isArray(parsed.items) && parsed.bag.pockets?.length) {
-        const res =
-          Array.isArray(parsed.placements) && parsed.placements.length > 0
-            ? parsed.placements
-            : run3DBinPacking(parsed.bag, parsed.items, {
-                strategy: parsed.strategy ?? 'volume',
-                applyCompression: Boolean(parsed.applyCompression ?? true),
-              }).placements;
-        return {
-          bag: parsed.bag,
-          items: parsed.items,
-          placements: res,
-          // Always recompute unpacked IDs authoritatively from manifest vs restored placements
-          unpackedInstanceIds: computeUnpackedFromState(parsed.items, res),
-          strategy: parsed.strategy ?? 'volume',
-          applyCompression: parsed.applyCompression ?? true,
-          snapshots: Array.isArray(parsed.snapshots) ? parsed.snapshots : [],
-        };
-      }
+    const parsed = parseWorkspaceSnapshot(localStorage.getItem(STORAGE_KEY));
+    if (parsed) {
+      const placements =
+        parsed.placements ??
+        run3DBinPacking(parsed.bag, parsed.items, {
+          strategy: parsed.strategy,
+          applyCompression: parsed.applyCompression,
+        }).placements;
+      return {
+        bag: parsed.bag,
+        items: parsed.items,
+        placements,
+        // Always recompute unpacked IDs authoritatively from manifest vs restored placements
+        unpackedInstanceIds: computeUnpackedFromState(parsed.items, placements),
+        strategy: parsed.strategy,
+        applyCompression: parsed.applyCompression,
+        snapshots: parsed.snapshots,
+      };
     }
   } catch {
     // Ignore storage read errors
@@ -207,6 +204,7 @@ export default function App() {
           ew: bag.emptyWeightG,
           mw: bag.maxWeightG,
           pw: bag.preferredMaxWeightG,
+          ec: bag.emptyBagCog ?? null,
           p: bag.pockets.map((p) => [
             p.id,
             p.type,
