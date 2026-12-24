@@ -150,6 +150,8 @@ export function run3DBinPacking(
     existingPlacements?: PlacedItem[];
     /** When false (default), pockets with geometry errors are excluded from automatic packing */
     allowInvalidPockets?: boolean;
+    /** When true, keep valid existing unlocked items at their current positions or move the minimum needed */
+    preserveExisting?: boolean;
   }
 ): PackingResult {
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -158,6 +160,7 @@ export function run3DBinPacking(
     applyCompression,
     existingPlacements = [],
     allowInvalidPockets = false,
+    preserveExisting = false,
   } = options;
 
   const itemsById = new Map(items.map((it) => [it.id, it]));
@@ -173,16 +176,18 @@ export function run3DBinPacking(
     : bag.pockets.filter((p) => invalidPocketIds.has(p.id)).map((p) => p.id);
 
   // 2. Validate existing locked placements before inserting any into obstacles
+  const lockedInput = preserveExisting
+    ? existingPlacements.filter((p) => p.locked)
+    : existingPlacements;
   const { validLocked, conflicts: lockedConflicts } = validateLockedPlacements(
-    existingPlacements,
+    lockedInput,
     bag,
     items,
     applyCompression
   );
   const lockedIds = new Set(validLocked.map((p) => p.instanceId));
-  const toPackBase = allInstances.filter((inst) => !lockedIds.has(inst.instanceId));
 
-  // 3. Deterministic multi-start heuristic orderings
+  // 3. Deterministic multi-start heuristic orderings helper
   const orderings: OrderingMode[] = [
     'strategy',
     'volume_desc',
@@ -190,43 +195,199 @@ export function run3DBinPacking(
     'base_area_desc',
   ];
 
-  let bestRun: RunEvaluation | null = null;
+  const solveWithFixed = (fixedPlacements: PlacedItem[]): RunEvaluation => {
+    const fixedIds = new Set(fixedPlacements.map((p) => p.instanceId));
+    const toPackBase = allInstances.filter((inst) => !fixedIds.has(inst.instanceId));
+    let best: RunEvaluation | null = null;
 
-  for (const ordering of orderings) {
-    const attempt = runSingleHeuristicPass(
-      bag,
-      eligiblePockets,
-      itemsById,
-      toPackBase,
-      validLocked,
-      strategy,
-      applyCompression,
-      ordering
-    );
+    for (const ordering of orderings) {
+      const attempt = runSingleHeuristicPass(
+        bag,
+        eligiblePockets,
+        itemsById,
+        toPackBase,
+        fixedPlacements,
+        strategy,
+        applyCompression,
+        ordering
+      );
 
-    const collisions = detectCollisions(attempt.placements, bag, itemsById);
-    const metrics = computeMetrics(
+      const collisions = detectCollisions(attempt.placements, bag, itemsById);
+      const metrics = computeMetrics(
+        bag,
+        items,
+        attempt.placements,
+        attempt.unpackedInstanceIds,
+        0,
+        collisions.status
+      );
+      const evaluated = buildRunEvaluation(
+        attempt.placements,
+        attempt.unpackedInstanceIds,
+        collisions,
+        metrics,
+        strategy
+      );
+
+      if (!best || isRunBetter(evaluated, best)) {
+        best = evaluated;
+      }
+    }
+    return best!;
+  };
+
+  const unlockedCandidates = preserveExisting
+    ? existingPlacements.filter((p) => !p.locked && !lockedIds.has(p.instanceId))
+    : [];
+
+  let chosen: RunEvaluation;
+  let keptExistingCount: number | undefined;
+  let movedExistingCount: number | undefined;
+
+  if (preserveExisting && unlockedCandidates.length > 0) {
+    // Validate unlocked candidates as temporary fixed anchors (excluding invalid pockets)
+    const eligibleUnlocked = allowInvalidPockets
+      ? unlockedCandidates
+      : unlockedCandidates.filter((p) => !invalidPocketIds.has(p.pocketId));
+    const { validLocked: combinedValid } = validateLockedPlacements(
+      [...validLocked, ...eligibleUnlocked.map((p) => ({ ...p, locked: true }))],
       bag,
       items,
-      attempt.placements,
-      attempt.unpackedInstanceIds,
-      0,
-      collisions.status
+      applyCompression
     );
-    const evaluated = buildRunEvaluation(
-      attempt.placements,
-      attempt.unpackedInstanceIds,
-      collisions,
-      metrics,
-      strategy
-    );
+    const validAnchors = combinedValid
+      .filter((p) => !lockedIds.has(p.instanceId))
+      .map((p) => ({ ...p, locked: false }));
 
-    if (!bestRun || isRunBetter(evaluated, bestRun)) {
-      bestRun = evaluated;
+    if (validAnchors.length === 0) {
+      chosen = solveWithFixed(validLocked);
+    } else {
+      // Pass A: keep ALL valid existing unlocked items right where they are (0 moves)
+      const zeroMoveRun = solveWithFixed([...validLocked, ...validAnchors]);
+
+      if (zeroMoveRun.unpackedInstanceIds.length === 0) {
+        chosen = zeroMoveRun;
+      } else {
+        // Compute unconstrained baseline (respecting truly locked items only)
+        const unconstrainedRun = solveWithFixed(validLocked);
+
+        if (
+          unconstrainedRun.packedCount <= zeroMoveRun.packedCount &&
+          unconstrainedRun.hardErrorCount >= zeroMoveRun.hardErrorCount
+        ) {
+          // Moving existing items wouldn't fit more gear, so keep everything in place
+          chosen = zeroMoveRun;
+        } else {
+          // Prioritize releasing anchors in pockets matching unpacked items, then smallest volume
+          const unpackedIdSet = new Set(zeroMoveRun.unpackedInstanceIds);
+          const unpackedPockets = new Set<string>();
+          for (const inst of allInstances) {
+            if (!unpackedIdSet.has(inst.instanceId)) continue;
+            if (inst.item.preferredPocketId !== 'auto') {
+              unpackedPockets.add(inst.item.preferredPocketId);
+            }
+            for (const pk of getCandidatePockets(eligiblePockets, inst.item, strategy).slice(0, 2)) {
+              unpackedPockets.add(pk.id);
+            }
+          }
+
+          const orderedAnchors = [...validAnchors].sort((a, b) => {
+            const aMatch = unpackedPockets.has(a.pocketId) ? 0 : 1;
+            const bMatch = unpackedPockets.has(b.pocketId) ? 0 : 1;
+            if (aMatch !== bMatch) return aMatch - bMatch;
+            const vA = a.size.x * a.size.y * a.size.z;
+            const vB = b.size.x * b.size.y * b.size.z;
+            return vA - vB;
+          });
+
+          let bestMinimal: RunEvaluation = zeroMoveRun;
+          const singleTrialLimit = Math.min(orderedAnchors.length, 16);
+
+          // Pass B: try releasing 1 unlocked anchor at a time
+          for (let i = 0; i < singleTrialLimit; i++) {
+            const dropId = orderedAnchors[i].instanceId;
+            const kept = validAnchors.filter((p) => p.instanceId !== dropId);
+            const trial = solveWithFixed([...validLocked, ...kept]);
+            if (isRunBetter(trial, bestMinimal)) {
+              bestMinimal = trial;
+              if (
+                bestMinimal.packedCount >= unconstrainedRun.packedCount &&
+                bestMinimal.hardErrorCount <= unconstrainedRun.hardErrorCount
+              ) {
+                break;
+              }
+            }
+          }
+
+          // Pass C: if 1 move isn't enough to match unconstrained packed count, try releasing 2 anchors
+          if (
+            bestMinimal.packedCount < unconstrainedRun.packedCount &&
+            orderedAnchors.length >= 2
+          ) {
+            const pairCap = Math.min(orderedAnchors.length, 6);
+            outer: for (let i = 0; i < pairCap; i++) {
+              for (let j = i + 1; j < pairCap; j++) {
+                const dropA = orderedAnchors[i].instanceId;
+                const dropB = orderedAnchors[j].instanceId;
+                const kept = validAnchors.filter(
+                  (p) => p.instanceId !== dropA && p.instanceId !== dropB
+                );
+                const trial = solveWithFixed([...validLocked, ...kept]);
+                if (isRunBetter(trial, bestMinimal)) {
+                  bestMinimal = trial;
+                  if (
+                    bestMinimal.packedCount >= unconstrainedRun.packedCount &&
+                    bestMinimal.hardErrorCount <= unconstrainedRun.hardErrorCount
+                  ) {
+                    break outer;
+                  }
+                }
+              }
+            }
+          }
+
+          // Only fall back to full unconstrained re-pack if it fits strictly more items (or fewer hard errors)
+          if (
+            unconstrainedRun.packedCount > bestMinimal.packedCount ||
+            (unconstrainedRun.packedCount === bestMinimal.packedCount &&
+              unconstrainedRun.hardErrorCount < bestMinimal.hardErrorCount)
+          ) {
+            chosen = unconstrainedRun;
+          } else {
+            chosen = bestMinimal;
+          }
+        }
+      }
     }
+
+    // Measure exactly how many unlocked existing items stayed in place vs moved
+    const finalById = new Map(chosen.placements.map((p) => [p.instanceId, p]));
+    let kept = 0;
+    let moved = 0;
+    for (const orig of unlockedCandidates) {
+      const next = finalById.get(orig.instanceId);
+      if (!next) continue;
+      const dist = Math.hypot(
+        next.position.x - orig.position.x,
+        next.position.y - orig.position.y,
+        next.position.z - orig.position.z
+      );
+      const sameRot =
+        Math.abs(next.rotationDeg.x - orig.rotationDeg.x) <= 0.5 &&
+        Math.abs(next.rotationDeg.y - orig.rotationDeg.y) <= 0.5 &&
+        Math.abs(next.rotationDeg.z - orig.rotationDeg.z) <= 0.5;
+      if (next.pocketId === orig.pocketId && dist <= 0.15 && sameRot) {
+        kept++;
+      } else {
+        moved++;
+      }
+    }
+    keptExistingCount = kept;
+    movedExistingCount = moved;
+  } else {
+    chosen = solveWithFixed(validLocked);
   }
 
-  const chosen = bestRun!;
   const runtimeMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
   const finalMetrics = {
     ...chosen.metrics,
@@ -243,6 +404,8 @@ export function run3DBinPacking(
     metrics: finalMetrics,
     collisions: chosen.collisions,
     validationStatus: chosen.collisions.status,
+    keptExistingCount,
+    movedExistingCount,
   };
 }
 

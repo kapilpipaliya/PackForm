@@ -24,6 +24,7 @@ import { ITEM_COLORS } from '../data/presets';
 import { TRIP_TEMPLATES } from '../data/tripTemplates';
 import { analyzePhotoWithAI } from '../lib/imageUtils';
 import { getTripEssentialWarnings, TRIP_DURATION_OPTIONS } from '../lib/tripEssentials';
+import { resolveItemImage } from '../lib/itemImages';
 import { PhotoUploadZone } from './PhotoUploadZone';
 import { UnitNumberInput } from './UnitNumberInput';
 import {
@@ -581,19 +582,22 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
                       }}
                       className="flex items-center gap-2 min-w-0 flex-1 text-left"
                     >
-                      {item.photoUrl ? (
-                        <img
-                          src={item.photoUrl}
-                          alt={item.name}
-                          referrerPolicy="no-referrer"
-                          className="w-7 h-7 rounded-md object-cover border border-slate-200 shrink-0"
-                        />
-                      ) : (
-                        <span
-                          className="w-3.5 h-3.5 rounded-sm shrink-0 border border-black/10"
-                          style={{ backgroundColor: item.color }}
-                        />
-                      )}
+                      {(() => {
+                        const thumb = resolveItemImage(item);
+                        return thumb ? (
+                          <img
+                            src={thumb}
+                            alt={item.name}
+                            referrerPolicy="no-referrer"
+                            className="w-9 h-9 rounded-md object-cover border border-slate-200 bg-[#F1F5F9] shrink-0"
+                          />
+                        ) : (
+                          <span
+                            className="w-9 h-9 rounded-md shrink-0 border border-black/10"
+                            style={{ backgroundColor: item.color }}
+                          />
+                        );
+                      })()}
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
                           <span className="text-xs font-medium text-slate-900 truncate">
@@ -938,10 +942,22 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
                   key={libItem.id}
                   className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
                 >
-                  <span
-                    className="w-3 h-3 rounded-sm shrink-0 border border-black/10"
-                    style={{ backgroundColor: libItem.color }}
-                  />
+                  {(() => {
+                    const thumb = resolveItemImage(libItem);
+                    return thumb ? (
+                      <img
+                        src={thumb}
+                        alt={libItem.name}
+                        referrerPolicy="no-referrer"
+                        className="w-7 h-7 rounded object-cover border border-slate-200 bg-[#F1F5F9] shrink-0"
+                      />
+                    ) : (
+                      <span
+                        className="w-3.5 h-3.5 rounded-sm shrink-0 border border-black/10"
+                        style={{ backgroundColor: libItem.color }}
+                      />
+                    );
+                  })()}
                   <div className="min-w-0 flex-1">
                     <div className="text-xs font-medium text-slate-900 truncate">
                       {libItem.name}

@@ -43,6 +43,11 @@ import {
   getPocketTaperedBoundsAtY,
 } from '../lib/binPacking';
 import { formatItemWeight, formatLength, type UnitSystem } from '../lib/units';
+import {
+  buildRealisticItemMesh,
+  getOrCreateSurfaceTexture,
+  getSurfaceKindForItem,
+} from '../lib/proceduralItemMesh';
 
 export type CameraPreset = 'iso' | 'front' | 'top' | 'side';
 
@@ -412,6 +417,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
   const itemMeshMapRef = useRef<Map<string, Mesh>>(new Map());
   const draggingInstanceRef = useRef<string | null>(null);
   const photoTexCacheRef = useRef<Map<string, Texture>>(new Map());
+  const procTexCacheRef = useRef<Map<string, DynamicTexture>>(new Map());
   const dragRafRef = useRef<number | null>(null);
   const pendingDragRef = useRef<{ instanceId: string; pos: Vec3; pocketId: string } | null>(null);
 
@@ -736,6 +742,8 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
       canvas.removeEventListener('webglcontextrestored', onContextRestored);
       photoTexCacheRef.current.forEach((t) => t.dispose());
       photoTexCacheRef.current.clear();
+      procTexCacheRef.current.forEach((t) => t.dispose());
+      procTexCacheRef.current.clear();
       scene.dispose();
       engine.dispose();
     };
@@ -1021,6 +1029,20 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
     );
     const visibleIds = new Set(visiblePlacements.map((p) => p.instanceId));
 
+    const detachSharedTextures = (target: Mesh) => {
+      const m = target.material;
+      if (m instanceof PBRMaterial) {
+        m.albedoTexture = null;
+      } else if (m instanceof StandardMaterial) {
+        m.diffuseTexture = null;
+      }
+      target.getChildMeshes(true).forEach((child) => {
+        const cm = child.material;
+        if (cm instanceof PBRMaterial) cm.albedoTexture = null;
+        else if (cm instanceof StandardMaterial) cm.diffuseTexture = null;
+      });
+    };
+
     // Remove meshes no longer visible
     for (const [instId, mesh] of itemMeshMapRef.current.entries()) {
       if (!visibleIds.has(instId)) {
@@ -1029,6 +1051,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
           mesh.removeBehavior(bh);
           dragBehaviorsRef.current.delete(instId);
         }
+        detachSharedTextures(mesh);
         mesh.dispose(false, true);
         itemMeshMapRef.current.delete(instId);
       }
@@ -1063,7 +1086,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
       // Build mesh in its TRUE unrotated baseSize so rotations physically re-orient bottles/capsules
       const base = pl.baseSize ?? pl.size;
       const existing = itemMeshMapRef.current.get(pl.instanceId);
-      const sizeKey = `${item.shape}_${base.x}_${base.y}_${base.z}_${item.photoUrl ?? ''}`;
+      const sizeKey = `${item.shape}_${item.category}_${item.name}_${base.x}_${base.y}_${base.z}_${item.photoUrl ?? ''}`;
 
       let mesh: Mesh;
       if (existing && existing.metadata?.sizeKey === sizeKey) {
@@ -1075,59 +1098,22 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
             existing.removeBehavior(oldBh);
             dragBehaviorsRef.current.delete(pl.instanceId);
           }
+          detachSharedTextures(existing);
           existing.dispose(false, true);
         }
 
-        if (item.shape === 'cylinder') {
-          const diam = Math.min(base.x, base.z);
-          mesh = MeshBuilder.CreateCylinder(
-            `item_${pl.instanceId}`,
-            { diameter: diam, height: base.y, tessellation: 24 },
-            scene
-          );
-          if (Math.abs(base.x - base.z) > 0.2) {
-            mesh.scaling.x = base.x / Math.max(0.1, diam);
-            mesh.scaling.z = base.z / Math.max(0.1, diam);
-          }
-        } else if (item.shape === 'capsule') {
-          const maxAxis = Math.max(base.x, base.y, base.z);
-          const isXLong = base.x >= base.y && base.x >= base.z;
-          const isZLong = !isXLong && base.z >= base.y;
-          const r = isXLong
-            ? Math.min(base.y, base.z) / 2
-            : isZLong
-            ? Math.min(base.x, base.y) / 2
-            : Math.min(base.x, base.z) / 2;
-          mesh = MeshBuilder.CreateCapsule(
-            `item_${pl.instanceId}`,
-            {
-              radius: Math.max(0.6, r),
-              height: Math.max(r * 2 + 0.2, maxAxis),
-              tessellation: 18,
-              subdivisions: 4,
-            },
-            scene
-          );
-          if (isXLong) {
-            mesh.rotation.z = Math.PI / 2;
-            mesh.bakeCurrentTransformIntoVertices();
-          } else if (isZLong) {
-            mesh.rotation.x = Math.PI / 2;
-            mesh.bakeCurrentTransformIntoVertices();
-          }
-        } else {
-          mesh = MeshBuilder.CreateBox(
-            `item_${pl.instanceId}`,
-            { width: base.x, height: base.y, depth: base.z },
-            scene
-          );
-        }
+        mesh = buildRealisticItemMesh(item, pl.instanceId, base, scene, procTexCacheRef.current);
 
         mesh.parent = itemsRoot;
-        mesh.metadata = { instanceId: pl.instanceId, itemId: pl.itemId, sizeKey };
+        mesh.metadata = {
+          ...(mesh.metadata ?? {}),
+          instanceId: pl.instanceId,
+          itemId: pl.itemId,
+          sizeKey,
+        };
 
         if (shadowGen) {
-          shadowGen.addShadowCaster(mesh);
+          shadowGen.addShadowCaster(mesh, true);
         }
 
         const dragBehavior = new PointerDragBehavior({
@@ -1363,12 +1349,27 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
         mat.albedoTexture = tex;
         mat.albedoColor = Color3.White();
       } else {
-        mat.albedoTexture = null;
+        const surfKind = getSurfaceKindForItem(item);
+        mat.albedoTexture = getOrCreateSurfaceTexture(scene, procTexCacheRef.current, surfKind);
       }
 
       const isDimmed = Boolean(dimmedInstanceIds?.has(pl.instanceId)) && !isSelected;
+      const isShoeEnvelope = Boolean(mesh.metadata?.isShoeEnvelope);
 
-      if (isColliding || isOutOfBounds) {
+      if (isShoeEnvelope) {
+        // Keep the sneaker pick-box nearly invisible so the sculpted pair of shoes shows cleanly
+        mat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
+        if (isColliding || isOutOfBounds) {
+          mat.emissiveColor = new Color3(0.75, 0.08, 0.08);
+          mat.alpha = 0.28;
+        } else if (isSelected) {
+          mat.emissiveColor = new Color3(0.28, 0.11, 0.02);
+          mat.alpha = 0.14;
+        } else {
+          mat.emissiveColor = Color3.Black();
+          mat.alpha = 0.0;
+        }
+      } else if (isColliding || isOutOfBounds) {
         mat.emissiveColor = new Color3(0.75, 0.08, 0.08);
         mat.alpha = isDimmed ? 0.35 : 0.88;
       } else if (isSelected) {
@@ -1382,8 +1383,27 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
         mat.alpha = 0.96;
       }
 
-      // Remove legacy child wireframes on item meshes (axis-aligned AABB cages live in overlayRoot)
-      mesh.getChildMeshes(true).forEach((child) => child.dispose());
+      // Apply matching dimming / highlight state to sculpted child decor meshes
+      // while removing any non-decor legacy child wireframes
+      mesh.getChildMeshes(true).forEach((child) => {
+        if (!child.metadata?.isDecor) {
+          child.dispose();
+          return;
+        }
+        const cm = child.material;
+        if (cm instanceof PBRMaterial || cm instanceof StandardMaterial) {
+          cm.alpha = isDimmed ? 0.22 : 1;
+          if (cm instanceof PBRMaterial) {
+            if (isShoeEnvelope && (isColliding || isOutOfBounds)) {
+              cm.emissiveColor = new Color3(0.55, 0.06, 0.06);
+            } else if (isShoeEnvelope && isSelected) {
+              cm.emissiveColor = new Color3(0.22, 0.09, 0.02);
+            } else {
+              cm.emissiveColor = Color3.Black();
+            }
+          }
+        }
+      });
     }
   }, [
     bag,

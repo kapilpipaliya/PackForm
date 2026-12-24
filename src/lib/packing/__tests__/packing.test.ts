@@ -1775,6 +1775,118 @@ test('custom airline policies prepend and evaluate dimensions and weight accurat
   assert.equal(failRes.weightOverG, 500);
 });
 
+test('preserveExisting keeps existing unlocked items in exact place when new item fits open space', () => {
+  const bag = makeBag({ width: 32, height: 42, depth: 20 });
+  const a = makeItem({ id: 'a', name: 'Cube A', width: 10, height: 10, depth: 10 });
+  const b = makeItem({ id: 'b', name: 'Cube B', width: 10, height: 10, depth: 10 });
 
+  // Place item A manually on the RIGHT side (not where greedy normally puts it at minX)
+  const manualA: PlacedItem = {
+    instanceId: 'a',
+    itemId: 'a',
+    copyIndex: 1,
+    pocketId: 'main',
+    position: { x: 9, y: 6, z: 2 },
+    baseSize: { x: 10, y: 10, z: 10 },
+    size: { x: 10, y: 10, z: 10 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 1,
+    locked: false,
+    compressed: false,
+  };
 
+  const res = run3DBinPacking(bag, [a, b], {
+    strategy: 'volume',
+    applyCompression: false,
+    existingPlacements: [manualA],
+    preserveExisting: true,
+  });
+
+  assert.equal(res.placements.length, 2);
+  assert.equal(res.collisions.pairs.length, 0);
+  assert.equal(res.collisions.boundaries.length, 0);
+  assert.equal(res.keptExistingCount, 1);
+  assert.equal(res.movedExistingCount, 0);
+
+  const placedA = res.placements.find((p) => p.instanceId === 'a')!;
+  assert.equal(placedA.position.x, manualA.position.x);
+  assert.equal(placedA.position.y, manualA.position.y);
+  assert.equal(placedA.position.z, manualA.position.z);
+  assert.equal(placedA.locked, false);
+});
+
+test('preserveExisting moves only the minimum unlocked item(s) when a new item requires freeing space', () => {
+  const bag = makeBag({
+    width: 34,
+    height: 14,
+    depth: 14,
+    pockets: [
+      {
+        id: 'main',
+        name: 'Single Row Bay',
+        type: 'main',
+        width: 30,
+        height: 10,
+        depth: 10,
+        offsetX: 0,
+        offsetY: 1,
+        offsetZ: 0,
+        color: '#3B82F6',
+        accessPriority: 4,
+      },
+    ],
+  });
+
+  // Row is 30 cm wide: A sits on far left [-15..-5], B sits slightly centered [-2..8]
+  // Leaving gaps of 3 cm and 7 cm -> a new 10 cm item C CANNOT fit without moving B!
+  // Minimal move should keep A at [-15..-5] and shift ONLY B.
+  const a = makeItem({ id: 'a', width: 10, height: 10, depth: 10, allowRotation: false });
+  const b = makeItem({ id: 'b', width: 10, height: 10, depth: 10, allowRotation: false });
+  const c = makeItem({ id: 'c', width: 10, height: 10, depth: 10, allowRotation: false });
+
+  const existing: PlacedItem[] = [
+    {
+      instanceId: 'a',
+      itemId: 'a',
+      copyIndex: 1,
+      pocketId: 'main',
+      position: { x: -10, y: 6, z: 0 },
+      baseSize: { x: 10, y: 10, z: 10 },
+      size: { x: 10, y: 10, z: 10 },
+      rotationDeg: { x: 0, y: 0, z: 0 },
+      packOrder: 1,
+      locked: false,
+      compressed: false,
+    },
+    {
+      instanceId: 'b',
+      itemId: 'b',
+      copyIndex: 1,
+      pocketId: 'main',
+      position: { x: 3, y: 6, z: 0 },
+      baseSize: { x: 10, y: 10, z: 10 },
+      size: { x: 10, y: 10, z: 10 },
+      rotationDeg: { x: 0, y: 0, z: 0 },
+      packOrder: 2,
+      locked: false,
+      compressed: false,
+    },
+  ];
+
+  const res = run3DBinPacking(bag, [a, b, c], {
+    strategy: 'volume',
+    applyCompression: false,
+    existingPlacements: existing,
+    preserveExisting: true,
+  });
+
+  assert.equal(res.placements.length, 3);
+  assert.equal(res.collisions.pairs.length, 0);
+  assert.equal(res.collisions.boundaries.length, 0);
+  assert.equal(res.keptExistingCount, 1);
+  assert.equal(res.movedExistingCount, 1);
+
+  const placedA = res.placements.find((p) => p.instanceId === 'a')!;
+  assert.equal(placedA.position.x, -10);
+});
 

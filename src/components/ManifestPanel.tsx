@@ -34,6 +34,7 @@ import {
 } from '../lib/binPacking';
 import { parseWorkspaceSnapshot, type ParsedWorkspace } from '../lib/workspaceStorage';
 import { getTripEssentialWarnings, TRIP_DURATION_OPTIONS } from '../lib/tripEssentials';
+import { resolveItemImage } from '../lib/itemImages';
 import {
   formatItemWeight,
   formatLengthCompact,
@@ -565,8 +566,25 @@ export const ManifestPanel: React.FC<ManifestPanelProps> = ({
                   <button
                     type="button"
                     onClick={() => onSelectInstance(pl.instanceId)}
-                    className="min-w-0 flex-1 text-left"
+                    className="min-w-0 flex-1 text-left flex items-center gap-2"
                   >
+                    {(() => {
+                      const thumb = resolveItemImage(item);
+                      return thumb ? (
+                        <img
+                          src={thumb}
+                          alt={item.name}
+                          referrerPolicy="no-referrer"
+                          className="w-8 h-8 rounded object-cover border border-slate-200 bg-[#F1F5F9] shrink-0"
+                        />
+                      ) : (
+                        <span
+                          className="w-3 h-3 rounded-sm shrink-0 border border-black/10"
+                          style={{ backgroundColor: item.color }}
+                        />
+                      );
+                    })()}
+                    <div className="min-w-0 flex-1">
                     <div className="flex items-baseline justify-between gap-2">
                       <span
                         className={`text-xs font-medium text-slate-900 truncate ${
@@ -591,6 +609,7 @@ export const ManifestPanel: React.FC<ManifestPanelProps> = ({
                           compressed
                         </>
                       )}
+                    </div>
                     </div>
                   </button>
                 </div>

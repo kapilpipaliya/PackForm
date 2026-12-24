@@ -51,6 +51,7 @@ interface PackerPanelProps {
   onToggleCompression: (v: boolean) => void;
   onToggleSnapToGrid: (v: boolean) => void;
   onRunAutoPack: () => void;
+  onRunFreshPack?: () => void;
   onDropAllGravity: () => void;
   onSetPlaybackStep: (step: number | null) => void;
   onTogglePlaySequence: () => void;
@@ -98,6 +99,7 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
   onToggleCompression,
   onToggleSnapToGrid,
   onRunAutoPack,
+  onRunFreshPack,
   onDropAllGravity,
   onSetPlaybackStep,
   onTogglePlaySequence,
@@ -164,21 +166,32 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
           </label>
         </div>
 
-        <div className="grid grid-cols-2 gap-2 pt-1">
-          <button
-            type="button"
-            onClick={onRunAutoPack}
-            className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-[#EA580C] text-white text-xs font-semibold hover:bg-[#C2410C] transition-colors whitespace-nowrap"
-          >
-            <RotateCcw className="w-3.5 h-3.5" /> Re-pack all
-          </button>
-          <button
-            type="button"
-            onClick={onDropAllGravity}
-            className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border border-slate-200 bg-white text-slate-800 text-xs font-medium hover:bg-slate-50 transition-colors whitespace-nowrap"
-          >
-            <ArrowDownToLine className="w-3.5 h-3.5" /> Settle gravity
-          </button>
+        <div className="space-y-2 pt-1">
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={onRunAutoPack}
+              className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-[#EA580C] text-white text-xs font-semibold hover:bg-[#C2410C] transition-colors whitespace-nowrap"
+            >
+              <Sparkles className="w-3.5 h-3.5" /> Auto-Pack
+            </button>
+            <button
+              type="button"
+              onClick={onDropAllGravity}
+              className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border border-slate-200 bg-white text-slate-800 text-xs font-medium hover:bg-slate-50 transition-colors whitespace-nowrap"
+            >
+              <ArrowDownToLine className="w-3.5 h-3.5" /> Settle gravity
+            </button>
+          </div>
+          {onRunFreshPack && (
+            <button
+              type="button"
+              onClick={onRunFreshPack}
+              className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg border border-slate-200 bg-slate-50 text-slate-600 text-[11px] font-medium hover:bg-slate-100 hover:text-slate-900 transition-colors whitespace-nowrap"
+            >
+              <RotateCcw className="w-3 h-3" /> Fresh re-pack from scratch
+            </button>
+          )}
         </div>
 
         {/* Strategy comparison matrix (cached / on-demand) */}

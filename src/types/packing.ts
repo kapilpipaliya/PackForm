@@ -287,6 +287,10 @@ export interface PackingResult {
   metrics: PackingMetrics;
   collisions: CollisionReport;
   validationStatus: ValidationStatus;
+  /** Number of previously placed unlocked items kept in their exact spot when preserveExisting is enabled */
+  keptExistingCount?: number;
+  /** Number of previously placed unlocked items moved or evicted to fit new/changed gear */
+  movedExistingCount?: number;
 }
 
 export interface StrategyComparisonEntry {

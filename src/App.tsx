@@ -37,6 +37,7 @@ import {
   run3DBinPacking,
   type PackingSuggestion,
 } from './lib/binPacking';
+import { resolveItemImage } from './lib/itemImages';
 import {
   formatItemWeight,
   formatLength,
@@ -514,12 +515,14 @@ export default function App() {
       nextItems: GearItem[] = activeItems,
       nextStrategy: PackingStrategy = strategy,
       nextCompression: boolean = applyCompression,
-      keepLocked = true
+      keepLocked = true,
+      preserveExisting = keepLocked
     ) => {
       const result = run3DBinPacking(nextBag, nextItems, {
         strategy: nextStrategy,
         applyCompression: nextCompression,
         existingPlacements: keepLocked ? dragHistoryRef.current.current : [],
+        preserveExisting,
       });
       setLockedConflicts(result.lockedConflicts);
       setExcludedPocketIds(result.excludedPocketIds);
@@ -527,6 +530,22 @@ export default function App() {
       setPlaybackStepLimit(null);
       setIsPlayingSequence(false);
       const messages: string[] = [];
+      if (
+        preserveExisting &&
+        result.keptExistingCount !== undefined &&
+        result.movedExistingCount !== undefined &&
+        result.keptExistingCount + result.movedExistingCount > 0
+      ) {
+        if (result.movedExistingCount === 0) {
+          messages.push(
+            `Kept all ${result.keptExistingCount} existing ${result.keptExistingCount === 1 ? 'item' : 'items'} in place.`
+          );
+        } else {
+          messages.push(
+            `Kept ${result.keptExistingCount} in place · moved ${result.movedExistingCount} to fit gear.`
+          );
+        }
+      }
       if (result.lockedConflicts.length > 0) {
         messages.push(
           `${result.lockedConflicts.length} locked item(s) had conflicts and were re-evaluated.`
@@ -1100,7 +1119,7 @@ export default function App() {
           </div>
           <button
             type="button"
-            onClick={() => runPack(bag, activeItems, strategy, applyCompression, true)}
+            onClick={() => runPack(bag, activeItems, strategy, applyCompression, true, true)}
             className="px-4 py-2 rounded-lg bg-[#EA580C] text-white text-xs font-semibold hover:bg-[#C2410C] active:scale-[0.99] transition-all whitespace-nowrap shrink-0"
           >
             Auto-Pack 3D
@@ -1268,14 +1287,15 @@ export default function App() {
                   tripTotalWeightG={tripTotalWeightG}
                   onChangeStrategy={(nextStrategy) => {
                     setStrategy(nextStrategy);
-                    runPack(bag, activeItems, nextStrategy, applyCompression, true);
+                    runPack(bag, activeItems, nextStrategy, applyCompression, true, false);
                   }}
                   onToggleCompression={(nextComp) => {
                     setApplyCompression(nextComp);
-                    runPack(bag, activeItems, strategy, nextComp, true);
+                    runPack(bag, activeItems, strategy, nextComp, true, false);
                   }}
                   onToggleSnapToGrid={setSnapToGrid}
-                  onRunAutoPack={() => runPack(bag, activeItems, strategy, applyCompression, false)}
+                  onRunAutoPack={() => runPack(bag, activeItems, strategy, applyCompression, true, true)}
+                  onRunFreshPack={() => runPack(bag, activeItems, strategy, applyCompression, false, false)}
                   onDropAllGravity={handleDropAllGravity}
                   onSetPlaybackStep={(step) => {
                     setIsPlayingSequence(false);
@@ -1592,10 +1612,22 @@ export default function App() {
           {selectedPlacement && selectedItem && (
             <div className="no-print absolute bottom-9 left-1/2 -translate-x-1/2 z-10 max-w-[94%] px-3 py-2 rounded-xl bg-white/95 backdrop-blur-md border border-slate-200 shadow-lg flex flex-wrap items-center gap-2.5 text-xs">
               <div className="flex items-center gap-2 pr-2 border-r border-slate-200 min-w-0">
-                <span
-                  className="w-3 h-3 rounded-sm shrink-0 border border-black/10"
-                  style={{ backgroundColor: selectedItem.color }}
-                />
+                {(() => {
+                  const thumb = resolveItemImage(selectedItem);
+                  return thumb ? (
+                    <img
+                      src={thumb}
+                      alt={selectedItem.name}
+                      referrerPolicy="no-referrer"
+                      className="w-8 h-8 rounded-md object-cover border border-slate-200 bg-[#F1F5F9] shrink-0"
+                    />
+                  ) : (
+                    <span
+                      className="w-3 h-3 rounded-sm shrink-0 border border-black/10"
+                      style={{ backgroundColor: selectedItem.color }}
+                    />
+                  );
+                })()}
                 <div className="min-w-0">
                   <div className="font-semibold text-slate-900 truncate max-w-[160px]">
                     {selectedItem.name}
@@ -1787,7 +1819,7 @@ export default function App() {
               {collisions.totalIssues > 0 && (
                 <button
                   type="button"
-                  onClick={() => runPack(bag, items, strategy, applyCompression, false)}
+                  onClick={() => runPack(bag, activeItems, strategy, applyCompression, true, true)}
                   className="w-full py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-700 transition-colors"
                 >
                   Resolve issues
