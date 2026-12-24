@@ -1,12 +1,14 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   BookmarkPlus,
   ChevronDown,
   ChevronRight,
   Lock,
   Plus,
   Search,
+  Shirt,
   Trash2,
   Unlock,
 } from 'lucide-react';
@@ -16,10 +18,12 @@ import type {
   ItemCategory,
   ItemShape,
   PlacedItem,
+  TripDuration,
 } from '../types/packing';
 import { ITEM_COLORS } from '../data/presets';
 import { TRIP_TEMPLATES } from '../data/tripTemplates';
 import { analyzePhotoWithAI } from '../lib/imageUtils';
+import { getTripEssentialWarnings, TRIP_DURATION_OPTIONS } from '../lib/tripEssentials';
 import { PhotoUploadZone } from './PhotoUploadZone';
 import { UnitNumberInput } from './UnitNumberInput';
 import {
@@ -37,11 +41,17 @@ import {
 interface ItemsPanelProps {
   bag: BagSpec;
   items: GearItem[];
+  allTripItems?: GearItem[];
   libraryItems: GearItem[];
   placements: PlacedItem[];
   unpackedInstanceIds: string[];
   selectedInstanceId: string | null;
   unitSystem: UnitSystem;
+  hasSecondBag?: boolean;
+  otherBagName?: string;
+  tripDuration?: TripDuration;
+  onChangeTripDuration?: (duration: TripDuration) => void;
+  onMoveItemToOtherBag?: (itemId: string) => void;
   onAddItems: (newItems: GearItem[]) => void;
   onReplaceItems: (nextItems: GearItem[], label: string) => void;
   onUpdateItem: (itemId: string, patch: Partial<GearItem>) => void;
@@ -74,11 +84,17 @@ const CATEGORIES: Array<{ value: ItemCategory; label: string }> = [
 export const ItemsPanel: React.FC<ItemsPanelProps> = ({
   bag,
   items,
+  allTripItems,
   libraryItems,
   placements,
   unpackedInstanceIds,
   selectedInstanceId,
   unitSystem,
+  hasSecondBag = false,
+  otherBagName,
+  tripDuration = 'weekend',
+  onChangeTripDuration,
+  onMoveItemToOtherBag,
   onAddItems,
   onReplaceItems,
   onUpdateItem,
@@ -124,11 +140,20 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
 
   const unpackedSet = useMemo(() => new Set(unpackedInstanceIds), [unpackedInstanceIds]);
 
+  const essentialWarnings = useMemo(
+    () => getTripEssentialWarnings(allTripItems ?? items, tripDuration),
+    [allTripItems, items, tripDuration]
+  );
+
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
     return items.filter((it) => {
       if (q && !it.name.toLowerCase().includes(q) && !it.category.includes(q)) return false;
+      if (filterPocket === 'worn') {
+        return Boolean(it.wornOnPerson);
+      }
       if (filterPocket === 'unpacked') {
+        if (it.wornOnPerson) return false;
         const list = placementByItemId.get(it.id) ?? [];
         return list.length < it.quantity;
       }
@@ -453,8 +478,65 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
               </option>
             ))}
             <option value="unpacked">Unpacked</option>
+            <option value="worn">Worn on person</option>
           </select>
         </div>
+
+        {/* Trip-length essential checks */}
+        {onChangeTripDuration && (
+          <div className="mb-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-2 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-slate-600">Trip length</span>
+              <div className="inline-flex rounded-md border border-slate-200 bg-white p-0.5">
+                {TRIP_DURATION_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onChangeTripDuration(opt.id)}
+                    className={`px-1.5 py-0.5 text-[10px] font-medium rounded transition-colors ${
+                      tripDuration === opt.id
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {essentialWarnings.length > 0 && (
+              <div className="space-y-1 pt-0.5">
+                {essentialWarnings.slice(0, 3).map((w) => (
+                  <div
+                    key={w.id}
+                    className="flex items-center justify-between gap-2 text-[10px] text-amber-900 bg-amber-50 border border-amber-200/80 rounded px-2 py-1"
+                  >
+                    <span className="truncate">
+                      <AlertTriangle className="w-3 h-3 inline mr-1 -mt-0.5 text-amber-600" />
+                      {w.label}
+                    </span>
+                    {w.suggestedItem && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onAddItems([
+                            {
+                              ...w.suggestedItem!,
+                              id: `ess-${Date.now()}-${w.id}`,
+                            },
+                          ])
+                        }
+                        className="font-semibold text-[#C2410C] hover:underline shrink-0"
+                      >
+                        + Add
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Item cards */}
         <div className="space-y-1.5">
@@ -470,9 +552,12 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
                 selectedInstanceId && placedList.some((p) => p.instanceId === selectedInstanceId)
               );
               const isExpanded = expandedItemId === item.id;
+              const isWorn = Boolean(item.wornOnPerson);
               const isAnyUnpacked =
-                placedList.length < item.quantity || unpackedSet.has(item.id);
-              const pocketName = firstPlaced
+                !isWorn && (placedList.length < item.quantity || unpackedSet.has(item.id));
+              const pocketName = isWorn
+                ? 'Worn on person'
+                : firstPlaced
                 ? bag.pockets.find((p) => p.id === firstPlaced.pocketId)?.name ?? 'Bag'
                 : 'Unpacked';
 
@@ -523,7 +608,15 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
                         <div className="font-mono tabular-nums text-[10px] text-slate-500 truncate mt-0.5">
                           {formatLengthTriplet(item.width, item.height, item.depth, unitSystem)} ·{' '}
                           {formatItemWeight(item.weightG, unitSystem)} ·{' '}
-                          <span className={isAnyUnpacked ? 'text-amber-700 font-medium' : ''}>
+                          <span
+                            className={
+                              isAnyUnpacked
+                                ? 'text-amber-700 font-medium'
+                                : isWorn
+                                ? 'text-teal-700 font-medium'
+                                : ''
+                            }
+                          >
                             {isAnyUnpacked ? 'Does not fit' : pocketName}
                           </span>
                           {item.measurementSource === 'ai_estimate' && (
@@ -546,7 +639,35 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
                       )}
                     </button>
 
-                    {firstPlaced && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateItem(item.id, { wornOnPerson: !isWorn })}
+                      title={
+                        isWorn
+                          ? 'Move back into bag'
+                          : 'Mark as worn on person (excluded from bag volume & weight)'
+                      }
+                      aria-label={isWorn ? `Pack ${item.name} in bag` : `Mark ${item.name} worn`}
+                      className={`p-1 transition-colors shrink-0 ${
+                        isWorn
+                          ? 'text-teal-600'
+                          : 'text-slate-300 hover:text-slate-600'
+                      }`}
+                    >
+                      <Shirt className="w-3.5 h-3.5" />
+                    </button>
+                    {hasSecondBag && onMoveItemToOtherBag && (
+                      <button
+                        type="button"
+                        onClick={() => onMoveItemToOtherBag(item.id)}
+                        title={`Move to ${otherBagName ?? 'other bag'}`}
+                        aria-label={`Move ${item.name} to ${otherBagName ?? 'other bag'}`}
+                        className="p-1 text-slate-300 hover:text-[#EA580C] transition-colors shrink-0"
+                      >
+                        <ArrowLeftRight className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    {firstPlaced && !isWorn && (
                       <button
                         type="button"
                         onClick={() => onToggleLock(firstPlaced.instanceId)}
@@ -723,6 +844,17 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
                             }
                           />
                           Compressible
+                        </label>
+                        <label className="inline-flex items-center gap-1.5 col-span-2 text-teal-800">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(item.wornOnPerson)}
+                            onChange={(e) =>
+                              onUpdateItem(item.id, { wornOnPerson: e.target.checked })
+                            }
+                            className="accent-teal-600"
+                          />
+                          Worn on person (not inside bag)
                         </label>
                       </div>
 

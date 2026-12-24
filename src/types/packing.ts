@@ -22,6 +22,8 @@ export type PocketType =
 
 export type PackingStrategy = 'volume' | 'weight' | 'access';
 
+export type TripDuration = 'day' | 'weekend' | 'week' | 'extended';
+
 export type MeasurementSource = 'preset' | 'ai_estimate' | 'user_confirmed';
 
 export type ValidationStatus = 'valid' | 'warning' | 'invalid';
@@ -110,6 +112,10 @@ export interface GearItem {
   compressionRatio: number;
   preferredPocketId: string | 'auto';
   quantity: number;
+  /** Optional bag slot assignment for multi-bag trips ('bag-1' | 'bag-2') */
+  bagId?: string;
+  /** Worn on person (excluded from bag volume and carried bag weight limits) */
+  wornOnPerson?: boolean;
   photoUrl?: string;
   notes?: string;
   measurementSource?: MeasurementSource;

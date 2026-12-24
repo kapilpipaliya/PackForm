@@ -1,8 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BAG_PRESETS, DEFAULT_GEAR_ITEMS } from '../../../data/presets.ts';
-import { AIRLINE_POLICIES, evaluateAirlineCompliance } from '../../../data/airlines.ts';
+import {
+  AIRLINE_POLICIES,
+  evaluateAirlineCompliance,
+  getAllAirlinePolicies,
+} from '../../../data/airlines.ts';
 import { TRIP_TEMPLATES } from '../../../data/tripTemplates.ts';
+import { getTripEssentialWarnings } from '../../tripEssentials.ts';
+import { decodeSharePlanHash, encodeSharePlanUrl } from '../../sharePlan.ts';
 import type { BagSpec, GearItem, PlacedItem } from '../../../types/packing.ts';
 import {
   buildPackingCsv,
@@ -1640,6 +1646,135 @@ test('computePackingSuggestions recommends allowing rotation on blocked unrotate
   assert.ok(rot);
   assert.equal(rot.itemId, 'tallbox');
 });
+
+test('worn-on-person items are excluded from packing, unpacked list, volume, and bag weight limits', () => {
+  const bag = makeBag({
+    emptyWeightG: 1000,
+    maxWeightG: 3000,
+  });
+  const packed = makeItem({
+    id: 'packed-cube',
+    name: 'Packing Cube',
+    width: 18,
+    height: 8,
+    depth: 12,
+    weightG: 1200,
+  });
+  const worn = makeItem({
+    id: 'worn-boots',
+    name: 'Hiking Boots',
+    category: 'footwear',
+    width: 24,
+    height: 15,
+    depth: 20,
+    weightG: 2500,
+    wornOnPerson: true,
+  });
+  const res = run3DBinPacking(bag, [packed, worn], { strategy: 'volume', applyCompression: false });
+  assert.equal(res.placements.length, 1);
+  assert.equal(res.placements[0].itemId, 'packed-cube');
+  assert.equal(res.unpackedInstanceIds.length, 0);
+  assert.equal(res.metrics.cargoWeightG, 1200);
+  assert.equal(res.metrics.totalWeightG, 2200);
+  assert.equal(res.collisions.weightLimitViolation, null);
+});
+
+test('getTripEssentialWarnings flags missing gear scaled by trip duration', () => {
+  const dayWarnings = getTripEssentialWarnings([], 'day');
+  assert.ok(dayWarnings.some((w) => w.id === 'missing-hydration'));
+  assert.ok(dayWarnings.some((w) => w.id === 'missing-charger'));
+  assert.ok(!dayWarnings.some((w) => w.id === 'missing-documents'));
+
+  const weekWarnings = getTripEssentialWarnings([], 'week');
+  assert.ok(weekWarnings.some((w) => w.id === 'missing-documents'));
+  assert.ok(weekWarnings.some((w) => w.id === 'missing-toiletries'));
+  assert.ok(weekWarnings.some((w) => w.id === 'light-apparel-week'));
+  assert.ok(weekWarnings.some((w) => w.id === 'missing-footwear'));
+});
+
+test('parseWorkspaceSnapshot round-trips multi-bag backups, tripDuration, and checklist IDs', () => {
+  const bag1 = BAG_PRESETS[0];
+  const bag2 = BAG_PRESETS[1];
+  const it1 = makeItem({ id: 'i1', name: 'Cube', bagId: 'bag-1' });
+  const it2 = makeItem({ id: 'i2', name: 'Laptop', width: 22, height: 30, depth: 2, bagId: 'bag-2' });
+  const p1 = run3DBinPacking(bag1, [it1], { strategy: 'volume', applyCompression: true });
+  const p2 = run3DBinPacking(bag2, [it2], { strategy: 'access', applyCompression: false });
+
+  const raw = JSON.stringify({
+    bag: bag1,
+    items: [it1, it2],
+    placements: p1.placements,
+    strategy: 'volume',
+    applyCompression: true,
+    snapshots: [],
+    tripDuration: 'week',
+    activeBagIndex: 1,
+    packedChecklistIds: ['i1'],
+    secondaryBag: {
+      bag: bag2,
+      placements: p2.placements,
+      unpackedInstanceIds: p2.unpackedInstanceIds,
+      strategy: 'access',
+      applyCompression: false,
+      snapshots: [],
+    },
+  });
+
+  const parsed = parseWorkspaceSnapshot(raw);
+  assert.ok(parsed);
+  assert.equal(parsed.tripDuration, 'week');
+  assert.equal(parsed.activeBagIndex, 1);
+  assert.deepEqual(parsed.packedChecklistIds, ['i1']);
+  assert.equal(parsed.secondaryBag?.bag.name, bag2.name);
+  assert.equal(parsed.secondaryBag?.placements.length, 1);
+});
+
+test('encodeSharePlanUrl and decodeSharePlanHash round-trip cleanly and strip photos', async () => {
+  const bag = { ...BAG_PRESETS[1], photoUrl: 'data:image/png;base64,HUGE_BLOB' };
+  const item = makeItem({ id: 'share-it', name: 'Charger', photoUrl: 'data:image/png;base64,BLOB2' });
+  const packed = run3DBinPacking(bag, [item], { strategy: 'volume', applyCompression: false });
+
+  const encoded = await encodeSharePlanUrl({
+    v: 1,
+    savedAt: new Date().toISOString(),
+    tripDuration: 'weekend',
+    strategy: 'volume',
+    applyCompression: false,
+    bag,
+    items: [item],
+    placements: packed.placements,
+    unpackedInstanceIds: packed.unpackedInstanceIds,
+    packedChecklistIds: ['share-it'],
+  });
+  assert.ok(encoded.hash.startsWith('#plan='));
+  const decoded = await decodeSharePlanHash(encoded.hash);
+  assert.ok(decoded);
+  assert.equal(decoded.bag.name, bag.name);
+  assert.equal(decoded.bag.photoUrl, undefined);
+  assert.equal(decoded.items[0].photoUrl, undefined);
+  assert.equal(decoded.tripDuration, 'weekend');
+  assert.deepEqual(decoded.packedChecklistIds, ['share-it']);
+});
+
+test('custom airline policies prepend and evaluate dimensions and weight accurately', () => {
+  const custom = {
+    id: 'custom-test',
+    carrier: 'Budget Air',
+    allowanceType: 'personal_item' as const,
+    maxDimsCm: [42, 30, 18] as [number, number, number],
+    maxWeightG: 5000,
+    isCustom: true,
+  };
+  const all = getAllAirlinePolicies([custom]);
+  assert.equal(all[0].id, 'custom-test');
+  const bag = makeBag({ width: 30, height: 42, depth: 18 });
+  const passRes = evaluateAirlineCompliance(bag, 4800, custom);
+  assert.equal(passRes.pass, true);
+  const failRes = evaluateAirlineCompliance(bag, 5500, custom);
+  assert.equal(failRes.pass, false);
+  assert.equal(failRes.weightOverG, 500);
+});
+
 
 
 

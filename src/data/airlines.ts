@@ -9,6 +9,7 @@ export interface AirlinePolicy {
   maxDimsCm: [number, number, number];
   /** Optional weight limit in grams (null = no published fixed limit) */
   maxWeightG: number | null;
+  isCustom?: boolean;
 }
 
 export interface AirlineComplianceResult {
@@ -19,6 +20,65 @@ export interface AirlineComplianceResult {
   weightPass: boolean;
   weightOverG: number;
   pass: boolean;
+}
+
+const CUSTOM_AIRLINES_KEY = 'packform_custom_airlines_v1';
+
+export function loadCustomAirlinePolicies(): AirlinePolicy[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_AIRLINES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((p): p is Record<string, unknown> => !!p && typeof p === 'object')
+      .filter(
+        (p) =>
+          typeof p.id === 'string' &&
+          p.id.length > 0 &&
+          typeof p.carrier === 'string' &&
+          p.carrier.trim().length > 0 &&
+          (p.allowanceType === 'carry_on' || p.allowanceType === 'personal_item') &&
+          Array.isArray(p.maxDimsCm) &&
+          p.maxDimsCm.length === 3 &&
+          p.maxDimsCm.every((d) => typeof d === 'number' && Number.isFinite(d) && d > 0) &&
+          (p.maxWeightG === null ||
+            (typeof p.maxWeightG === 'number' &&
+              Number.isFinite(p.maxWeightG) &&
+              p.maxWeightG > 0))
+      )
+      .map((p) => ({
+        id: p.id as string,
+        carrier: (p.carrier as string).trim(),
+        allowanceType: p.allowanceType as 'carry_on' | 'personal_item',
+        maxDimsCm: [
+          Number((p.maxDimsCm as number[])[0]),
+          Number((p.maxDimsCm as number[])[1]),
+          Number((p.maxDimsCm as number[])[2]),
+        ] as [number, number, number],
+        maxWeightG: p.maxWeightG === null ? null : Math.round(p.maxWeightG as number),
+        isCustom: true,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomAirlinePolicies(policies: AirlinePolicy[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      CUSTOM_AIRLINES_KEY,
+      JSON.stringify(policies.map((p) => ({ ...p, isCustom: true })))
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function getAllAirlinePolicies(customPolicies: AirlinePolicy[] = []): AirlinePolicy[] {
+  return [...customPolicies, ...AIRLINE_POLICIES];
 }
 
 export const AIRLINE_POLICIES: AirlinePolicy[] = [

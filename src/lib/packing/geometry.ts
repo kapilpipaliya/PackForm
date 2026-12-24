@@ -160,6 +160,7 @@ export function fitsInBounds(box: AABB, outer: AABB, tol = EPS): boolean {
 export function expandItemInstances(items: GearItem[]): ItemInstance[] {
   const instances: ItemInstance[] = [];
   for (const item of items) {
+    if (item.wornOnPerson) continue;
     const qty = Math.max(1, Math.min(12, Math.floor(item.quantity || 1)));
     for (let i = 0; i < qty; i++) {
       instances.push({

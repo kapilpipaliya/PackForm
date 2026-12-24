@@ -8,6 +8,7 @@ import { UnitNumberInput } from './UnitNumberInput';
 import {
   formatLengthCompact,
   formatLengthTriplet,
+  formatTotalWeight,
   formatVolume,
   fromDisplayLength,
   fromDisplaySmallWeight,
@@ -18,6 +19,13 @@ import {
   type UnitSystem,
 } from '../lib/units';
 
+interface BagSlotSummary {
+  index: 0 | 1;
+  name: string;
+  itemCount: number;
+  totalWeightG: number;
+}
+
 interface BagPocketPanelProps {
   bag: BagSpec;
   presets: BagSpec[];
@@ -25,6 +33,12 @@ interface BagPocketPanelProps {
   activePocketId: string | null;
   showBagPhoto: boolean;
   unitSystem: UnitSystem;
+  bagSlots?: BagSlotSummary[];
+  activeBagIndex?: 0 | 1;
+  wornWeightG?: number;
+  onSwitchBag?: (index: 0 | 1) => void;
+  onAddSecondBag?: (preset: BagSpec) => void;
+  onRemoveSecondBag?: () => void;
   onToggleShowBagPhoto: () => void;
   onSelectPreset: (preset: BagSpec) => void;
   onUpdateBag: (nextBag: BagSpec, repack?: boolean) => void;
@@ -50,6 +64,12 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
   activePocketId,
   showBagPhoto,
   unitSystem,
+  bagSlots,
+  activeBagIndex = 0,
+  wornWeightG = 0,
+  onSwitchBag,
+  onAddSecondBag,
+  onRemoveSecondBag,
   onToggleShowBagPhoto,
   onSelectPreset,
   onUpdateBag,
@@ -62,6 +82,7 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
   const [pocketBusy, setPocketBusy] = useState(false);
   const [pocketError, setPocketError] = useState<string | null>(null);
   const [expandedPocketId, setExpandedPocketId] = useState<string | null>(null);
+  const [showAddSecondBag, setShowAddSecondBag] = useState(false);
 
   const totalPocketLiters = bag.pockets.reduce(
     (sum, p) => sum + (p.width * p.height * p.depth) / 1000,
@@ -226,6 +247,111 @@ export const BagPocketPanel: React.FC<BagPocketPanelProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* Multi-bag trip switcher */}
+      {bagSlots && onSwitchBag && onAddSecondBag && (
+        <section className="space-y-2 pb-4 border-b border-slate-200">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-[13px] font-semibold text-slate-900">
+              Trip bags ({bagSlots.length}/2)
+            </h2>
+            {bagSlots.length === 1 && (
+              <button
+                type="button"
+                onClick={() => setShowAddSecondBag((v) => !v)}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-[#EA580C] hover:text-[#C2410C]"
+              >
+                <Plus className="w-3 h-3" /> Add 2nd bag
+              </button>
+            )}
+          </div>
+
+          {bagSlots.length === 2 ? (
+            <div className="space-y-1.5">
+              <div className="grid grid-cols-2 gap-1.5">
+                {bagSlots.map((slot) => {
+                  const isActive = activeBagIndex === slot.index;
+                  return (
+                    <button
+                      key={slot.index}
+                      type="button"
+                      onClick={() => onSwitchBag(slot.index)}
+                      className={`text-left px-2.5 py-2 rounded-lg border transition-colors min-w-0 ${
+                        isActive
+                          ? 'border-[#EA580C] bg-[#EA580C]/5'
+                          : 'border-slate-200 bg-white hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                          Bag {slot.index + 1}
+                        </span>
+                        <span className="font-mono tabular-nums text-[10px] text-slate-400">
+                          {slot.itemCount} pcs
+                        </span>
+                      </div>
+                      <div className="text-xs font-medium text-slate-900 truncate mt-0.5">
+                        {slot.name}
+                      </div>
+                      <div className="font-mono tabular-nums text-[10px] text-slate-500 mt-0.5">
+                        {formatTotalWeight(slot.totalWeightG, unitSystem, 1)}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex items-center justify-between text-[10px] text-slate-500 px-0.5">
+                <span className="font-mono tabular-nums">
+                  Trip total:{' '}
+                  {formatTotalWeight(
+                    bagSlots.reduce((s, b) => s + b.totalWeightG, 0) + wornWeightG,
+                    unitSystem,
+                    1
+                  )}
+                  {wornWeightG > 0
+                    ? ` (incl. ${formatTotalWeight(wornWeightG, unitSystem, 1)} worn)`
+                    : ''}
+                </span>
+                {onRemoveSecondBag && (
+                  <button
+                    type="button"
+                    onClick={onRemoveSecondBag}
+                    className="text-slate-400 hover:text-red-600 transition-colors"
+                  >
+                    Remove Bag 2
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            showAddSecondBag && (
+              <div className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50/70 p-2">
+                <div className="text-[11px] text-slate-600">
+                  Choose a second bag (e.g. under-seat personal item or daypack):
+                </div>
+                <div className="grid grid-cols-1 gap-1">
+                  {presets.map((preset) => (
+                    <button
+                      key={`sec-${preset.id}`}
+                      type="button"
+                      onClick={() => {
+                        onAddSecondBag(preset);
+                        setShowAddSecondBag(false);
+                      }}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border border-slate-200 bg-white hover:border-[#EA580C] text-left text-[11px] transition-colors"
+                    >
+                      <span className="font-medium text-slate-800 truncate">{preset.name}</span>
+                      <span className="font-mono tabular-nums text-[10px] text-slate-500 shrink-0">
+                        {formatLengthTriplet(preset.width, preset.height, preset.depth, unitSystem)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )
+          )}
+        </section>
+      )}
+
       {/* Bag photo upload */}
       <section className="space-y-2.5">
         <div className="flex items-baseline justify-between">

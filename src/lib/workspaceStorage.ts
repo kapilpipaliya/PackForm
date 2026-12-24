@@ -5,9 +5,19 @@ import type {
   PackingStrategy,
   PlacedItem,
   PocketSpec,
+  TripDuration,
   Vec3,
 } from '../types/packing.ts';
 import { expandItemInstances } from './packing/geometry.ts';
+
+export interface ParsedSecondaryBag {
+  bag: BagSpec;
+  placements: PlacedItem[];
+  unpackedInstanceIds: string[];
+  strategy: PackingStrategy;
+  applyCompression: boolean;
+  snapshots: PackingSnapshot[];
+}
 
 export interface ParsedWorkspace {
   bag: BagSpec;
@@ -17,9 +27,14 @@ export interface ParsedWorkspace {
   strategy: PackingStrategy;
   applyCompression: boolean;
   snapshots: PackingSnapshot[];
+  tripDuration?: TripDuration;
+  secondaryBag?: ParsedSecondaryBag | null;
+  activeBagIndex?: 0 | 1;
+  packedChecklistIds?: string[];
 }
 
 const VALID_STRATEGIES = new Set<PackingStrategy>(['volume', 'weight', 'access']);
+const VALID_DURATIONS = new Set<TripDuration>(['day', 'weekend', 'week', 'extended']);
 
 function isFiniteNum(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v);
@@ -144,7 +159,8 @@ export function parseWorkspaceSnapshot(raw: string | null): ParsedWorkspace | nu
   let unpackedInstanceIds: string[] | null = null;
   if (placements) {
     const placedIds = new Set(placements.map((p) => p.instanceId));
-    unpackedInstanceIds = expandItemInstances(items)
+    const bag1Items = items.filter((it) => !it.bagId || it.bagId === 'bag-1');
+    unpackedInstanceIds = expandItemInstances(bag1Items)
       .filter((inst) => !placedIds.has(inst.instanceId))
       .map((inst) => inst.instanceId);
   }
@@ -168,6 +184,59 @@ export function parseWorkspaceSnapshot(raw: string | null): ParsedWorkspace | nu
       )
     : [];
 
+  const tripDuration =
+    typeof obj.tripDuration === 'string' && VALID_DURATIONS.has(obj.tripDuration as TripDuration)
+      ? (obj.tripDuration as TripDuration)
+      : undefined;
+
+  let secondaryBag: ParsedSecondaryBag | null = null;
+  if (obj.secondaryBag && typeof obj.secondaryBag === 'object') {
+    const sb = obj.secondaryBag as Record<string, unknown>;
+    if (isValidBag(sb.bag)) {
+      const secPlacements = Array.isArray(sb.placements)
+        ? sb.placements.filter(isValidPlacement)
+        : [];
+      const secPlacedIds = new Set(secPlacements.map((p) => p.instanceId));
+      const bag2Items = items.filter((it) => it.bagId === 'bag-2');
+      const secUnpacked = expandItemInstances(bag2Items)
+        .filter((inst) => !secPlacedIds.has(inst.instanceId))
+        .map((inst) => inst.instanceId);
+      const secStrategy: PackingStrategy =
+        typeof sb.strategy === 'string' && VALID_STRATEGIES.has(sb.strategy as PackingStrategy)
+          ? (sb.strategy as PackingStrategy)
+          : 'volume';
+      const secCompression =
+        typeof sb.applyCompression === 'boolean' ? sb.applyCompression : true;
+      const secSnapshots: PackingSnapshot[] = Array.isArray(sb.snapshots)
+        ? sb.snapshots.filter(
+            (s): s is PackingSnapshot =>
+              Boolean(s) &&
+              typeof s === 'object' &&
+              typeof (s as Record<string, unknown>).id === 'string' &&
+              typeof (s as Record<string, unknown>).label === 'string' &&
+              Array.isArray((s as Record<string, unknown>).placements)
+          )
+        : [];
+      secondaryBag = {
+        bag: {
+          ...sb.bag,
+          emptyBagCog: isVec3(sb.bag.emptyBagCog) ? sb.bag.emptyBagCog : undefined,
+        },
+        placements: secPlacements,
+        unpackedInstanceIds: secUnpacked,
+        strategy: secStrategy,
+        applyCompression: secCompression,
+        snapshots: secSnapshots,
+      };
+    }
+  }
+
+  const activeBagIndex: 0 | 1 = secondaryBag && obj.activeBagIndex === 1 ? 1 : 0;
+
+  const packedChecklistIds = Array.isArray(obj.packedChecklistIds)
+    ? obj.packedChecklistIds.filter((id): id is string => typeof id === 'string')
+    : undefined;
+
   return {
     bag,
     items,
@@ -176,5 +245,9 @@ export function parseWorkspaceSnapshot(raw: string | null): ParsedWorkspace | nu
     strategy,
     applyCompression,
     snapshots,
+    tripDuration,
+    secondaryBag,
+    activeBagIndex,
+    packedChecklistIds,
   };
 }

@@ -69,6 +69,7 @@ interface BabylonViewportProps {
   cutawayRatio?: number; // 0 = off, 0.05..0.95 = slice from front toward back
   showLabels?: boolean;
   unitSystem?: UnitSystem;
+  dimmedInstanceIds?: Set<string>;
   captureRef?: React.MutableRefObject<(() => string | null) | null>;
 }
 
@@ -342,6 +343,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
   cutawayRatio = 0,
   showLabels = false,
   unitSystem = 'metric',
+  dimmedInstanceIds,
   captureRef,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -1364,12 +1366,17 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
         mat.albedoTexture = null;
       }
 
+      const isDimmed = Boolean(dimmedInstanceIds?.has(pl.instanceId)) && !isSelected;
+
       if (isColliding || isOutOfBounds) {
         mat.emissiveColor = new Color3(0.75, 0.08, 0.08);
-        mat.alpha = 0.88;
+        mat.alpha = isDimmed ? 0.35 : 0.88;
       } else if (isSelected) {
         mat.emissiveColor = new Color3(0.28, 0.11, 0.02);
         mat.alpha = 0.98;
+      } else if (isDimmed) {
+        mat.emissiveColor = Color3.Black();
+        mat.alpha = 0.22;
       } else {
         mat.emissiveColor = Color3.Black();
         mat.alpha = 0.96;
@@ -1388,6 +1395,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
     dragAxisMode,
     shiftHeld,
     playbackStepLimit,
+    dimmedInstanceIds,
   ]);
 
   // Rebuild world-space axis-aligned selection/collision/lock wireframe cages + collision links

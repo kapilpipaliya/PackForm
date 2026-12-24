@@ -42,6 +42,8 @@ interface PackerPanelProps {
   playbackStepLimit: number | null;
   isPlayingSequence: boolean;
   unitSystem: UnitSystem;
+  wornWeightG?: number;
+  tripTotalWeightG?: number;
   onChangeStrategy: (s: PackingStrategy) => void;
   onApplySuggestion: (suggestion: PackingSuggestion) => void;
   onRefreshComparison?: () => void;
@@ -87,6 +89,8 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
   playbackStepLimit,
   isPlayingSequence,
   unitSystem,
+  wornWeightG = 0,
+  tripTotalWeightG,
   onChangeStrategy,
   onApplySuggestion,
   onRefreshComparison,
@@ -321,6 +325,17 @@ export const PackerPanel: React.FC<PackerPanelProps> = ({
             </div>
             <div className="font-mono tabular-nums text-[10px] text-slate-400">
               max {formatTotalWeight(bag.maxWeightG, unitSystem, 1)}
+              {wornWeightG > 0 && (
+                <span className="block text-slate-500 mt-0.5">
+                  +{formatTotalWeight(wornWeightG, unitSystem, 2)} worn
+                </span>
+              )}
+              {tripTotalWeightG !== undefined &&
+                tripTotalWeightG > metrics.totalWeightG + wornWeightG + 1 && (
+                  <span className="block text-slate-500">
+                    Trip {formatTotalWeight(tripTotalWeightG, unitSystem, 2)}
+                  </span>
+                )}
             </div>
           </div>
         </div>

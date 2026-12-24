@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowDownToLine,
+  ArrowLeftRight,
   Crosshair,
   Grid,
   Layers,
@@ -19,6 +20,11 @@ import {
   Wand2,
 } from 'lucide-react';
 import { BAG_PRESETS, DEFAULT_GEAR_ITEMS } from './data/presets';
+import {
+  loadCustomAirlinePolicies,
+  saveCustomAirlinePolicies,
+  type AirlinePolicy,
+} from './data/airlines';
 import {
   compareStrategies,
   computeMetrics,
@@ -53,7 +59,16 @@ import {
   upsertLibraryBag,
   upsertLibraryItem,
 } from './lib/library';
-import { parseWorkspaceSnapshot } from './lib/workspaceStorage';
+import {
+  parseWorkspaceSnapshot,
+  type ParsedSecondaryBag,
+  type ParsedWorkspace,
+} from './lib/workspaceStorage';
+import {
+  decodeSharePlanHash,
+  encodeSharePlanUrl,
+  type DecodedSharedPlan,
+} from './lib/sharePlan';
 import type {
   BagSpec,
   GearItem,
@@ -63,6 +78,7 @@ import type {
   PackingStrategy,
   PlacedItem,
   StrategyComparisonEntry,
+  TripDuration,
   Vec3,
 } from './types/packing';
 import { BabylonViewport, type CameraPreset } from './components/BabylonViewport';
@@ -83,6 +99,15 @@ interface SavedState {
   strategy: PackingStrategy;
   applyCompression: boolean;
   snapshots: PackingSnapshot[];
+  tripDuration?: TripDuration;
+  secondaryBag?: ParsedSecondaryBag | null;
+  activeBagIndex?: 0 | 1;
+  packedChecklistIds?: string[];
+}
+
+function itemsForBagSlot(allItems: GearItem[], slot: 0 | 1): GearItem[] {
+  const slotId = slot === 0 ? 'bag-1' : 'bag-2';
+  return allItems.filter((it) => (it.bagId ?? 'bag-1') === slotId);
 }
 
 function computeUnpackedFromState(items: GearItem[], placements: PlacedItem[]): string[] {
@@ -92,25 +117,47 @@ function computeUnpackedFromState(items: GearItem[], placements: PlacedItem[]): 
     .map((inst) => inst.instanceId);
 }
 
-function loadInitialState(): SavedState & { unpackedInstanceIds: string[] } {
+function loadInitialState(): SavedState & {
+  unpackedInstanceIds: string[];
+  tripDuration: TripDuration;
+  otherBagState: ParsedSecondaryBag | null;
+  activeBagIndex: 0 | 1;
+  packedChecklistIds: string[];
+} {
   try {
     const parsed = parseWorkspaceSnapshot(localStorage.getItem(STORAGE_KEY));
     if (parsed) {
-      const placements =
+      const activeIdx: 0 | 1 = parsed.secondaryBag && parsed.activeBagIndex === 1 ? 1 : 0;
+      const bag1Items = itemsForBagSlot(parsed.items, 0);
+      const bag1Placements =
         parsed.placements ??
-        run3DBinPacking(parsed.bag, parsed.items, {
+        run3DBinPacking(parsed.bag, bag1Items, {
           strategy: parsed.strategy,
           applyCompression: parsed.applyCompression,
         }).placements;
-      return {
+      const bag1State: ParsedSecondaryBag = {
         bag: parsed.bag,
-        items: parsed.items,
-        placements,
-        // Always recompute unpacked IDs authoritatively from manifest vs restored placements
-        unpackedInstanceIds: computeUnpackedFromState(parsed.items, placements),
+        placements: bag1Placements,
+        unpackedInstanceIds: computeUnpackedFromState(bag1Items, bag1Placements),
         strategy: parsed.strategy,
         applyCompression: parsed.applyCompression,
         snapshots: parsed.snapshots,
+      };
+      const bag2State = parsed.secondaryBag ?? null;
+      const activeState = activeIdx === 1 && bag2State ? bag2State : bag1State;
+      const otherState = activeIdx === 1 && bag2State ? bag1State : bag2State;
+      return {
+        bag: activeState.bag,
+        items: parsed.items,
+        placements: activeState.placements,
+        unpackedInstanceIds: activeState.unpackedInstanceIds,
+        strategy: activeState.strategy,
+        applyCompression: activeState.applyCompression,
+        snapshots: activeState.snapshots,
+        tripDuration: parsed.tripDuration ?? 'weekend',
+        otherBagState: otherState,
+        activeBagIndex: activeIdx,
+        packedChecklistIds: parsed.packedChecklistIds ?? [],
       };
     }
   } catch {
@@ -130,6 +177,10 @@ function loadInitialState(): SavedState & { unpackedInstanceIds: string[] } {
     strategy: 'volume',
     applyCompression: true,
     snapshots: [],
+    tripDuration: 'weekend',
+    otherBagState: null,
+    activeBagIndex: 0,
+    packedChecklistIds: [],
   };
 }
 
@@ -145,6 +196,18 @@ export default function App() {
   const [unpackedInstanceIds, setUnpackedInstanceIds] = useState<string[]>(
     initial.unpackedInstanceIds
   );
+  const [activeBagIndex, setActiveBagIndex] = useState<0 | 1>(initial.activeBagIndex);
+  const [otherBagState, setOtherBagState] = useState<ParsedSecondaryBag | null>(
+    initial.otherBagState
+  );
+  const [tripDuration, setTripDuration] = useState<TripDuration>(initial.tripDuration);
+  const [packedChecklistIds, setPackedChecklistIds] = useState<Set<string>>(
+    () => new Set(initial.packedChecklistIds)
+  );
+  const [customAirlinePolicies, setCustomAirlinePolicies] = useState<AirlinePolicy[]>(() =>
+    loadCustomAirlinePolicies()
+  );
+  const [pendingSharedPlan, setPendingSharedPlan] = useState<DecodedSharedPlan | null>(null);
   const [lockedConflicts, setLockedConflicts] = useState<LockedConflict[]>([]);
   const [excludedPocketIds, setExcludedPocketIds] = useState<string[]>([]);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -194,8 +257,24 @@ export default function App() {
   const [playbackStepLimit, setPlaybackStepLimit] = useState<number | null>(null);
   const [isPlayingSequence, setIsPlayingSequence] = useState(false);
 
-  // Derived real-time collisions & spatial metrics
-  const itemsById = useMemo(() => new Map(items.map((it) => [it.id, it])), [items]);
+  // Derived per-bag items, worn totals & real-time collisions / spatial metrics
+  const activeBagSlotId = activeBagIndex === 0 ? 'bag-1' : 'bag-2';
+  const activeItems = useMemo(
+    () => items.filter((it) => (it.bagId ?? 'bag-1') === activeBagSlotId),
+    [items, activeBagSlotId]
+  );
+  const otherItems = useMemo(
+    () => items.filter((it) => (it.bagId ?? 'bag-1') !== activeBagSlotId),
+    [items, activeBagSlotId]
+  );
+  const wornWeightG = useMemo(
+    () =>
+      items
+        .filter((it) => it.wornOnPerson)
+        .reduce((sum, it) => sum + it.weightG * Math.max(1, it.quantity), 0),
+    [items]
+  );
+  const itemsById = useMemo(() => new Map(activeItems.map((it) => [it.id, it])), [activeItems]);
   const collisions = useMemo(
     () => detectCollisions(placements, bag, itemsById),
     [placements, bag, itemsById]
@@ -204,14 +283,42 @@ export default function App() {
     () =>
       computeMetrics(
         bag,
-        items,
+        activeItems,
         placements,
         unpackedInstanceIds,
         lastRuntimeMs,
         collisions.status
       ),
-    [bag, items, placements, unpackedInstanceIds, lastRuntimeMs, collisions.status]
+    [bag, activeItems, placements, unpackedInstanceIds, lastRuntimeMs, collisions.status]
   );
+  const otherBagWeightG = useMemo(() => {
+    if (!otherBagState) return 0;
+    const otherMap = new Map(otherItems.map((it) => [it.id, it]));
+    const cargo = otherBagState.placements.reduce(
+      (sum, pl) => sum + (otherMap.get(pl.itemId)?.weightG ?? 0),
+      0
+    );
+    return otherBagState.bag.emptyWeightG + cargo;
+  }, [otherBagState, otherItems]);
+  const tripTotalWeightG = metrics.totalWeightG + otherBagWeightG + wornWeightG;
+
+  const bagSlots = useMemo(() => {
+    const activeSummary = {
+      index: activeBagIndex,
+      name: bag.name,
+      itemCount: activeItems.filter((it) => !it.wornOnPerson).reduce((s, it) => s + Math.max(1, it.quantity), 0),
+      totalWeightG: metrics.totalWeightG,
+    };
+    if (!otherBagState) return [activeSummary];
+    const otherIdx: 0 | 1 = activeBagIndex === 0 ? 1 : 0;
+    const otherSummary = {
+      index: otherIdx,
+      name: otherBagState.bag.name,
+      itemCount: otherItems.filter((it) => !it.wornOnPerson).reduce((s, it) => s + Math.max(1, it.quantity), 0),
+      totalWeightG: otherBagWeightG,
+    };
+    return activeBagIndex === 0 ? [activeSummary, otherSummary] : [otherSummary, activeSummary];
+  }, [activeBagIndex, bag.name, activeItems, metrics.totalWeightG, otherBagState, otherItems, otherBagWeightG]);
 
   const currentComparisonKey = useMemo(
     () =>
@@ -241,7 +348,7 @@ export default function App() {
             p.accessPriority,
           ]),
         },
-        i: items.map((it) => [
+        i: activeItems.map((it) => [
           it.id,
           it.category,
           it.shape,
@@ -256,10 +363,11 @@ export default function App() {
           it.compressionRatio,
           it.preferredPocketId,
           it.quantity,
+          Boolean(it.wornOnPerson),
         ]),
         c: applyCompression,
       }),
-    [bag, items, applyCompression]
+    [bag, activeItems, applyCompression]
   );
 
   const runStrategyComparison = useCallback(() => {
@@ -269,7 +377,7 @@ export default function App() {
       setComparisonKey(currentComparisonKey);
       return;
     }
-    const next = compareStrategies(bag, items, { applyCompression, existingPlacements: [] });
+    const next = compareStrategies(bag, activeItems, { applyCompression, existingPlacements: [] });
     if (comparisonCacheRef.current.size > 16) {
       const oldest = comparisonCacheRef.current.keys().next().value;
       if (oldest !== undefined) comparisonCacheRef.current.delete(oldest);
@@ -277,7 +385,7 @@ export default function App() {
     comparisonCacheRef.current.set(currentComparisonKey, next);
     setStrategyComparison(next);
     setComparisonKey(currentComparisonKey);
-  }, [bag, items, applyCompression, currentComparisonKey]);
+  }, [bag, activeItems, applyCompression, currentComparisonKey]);
 
   // Populate comparison lazily only when Packer tab is open and user is not dragging
   useEffect(() => {
@@ -299,11 +407,29 @@ export default function App() {
     saveUnitSystem(unitSystem);
   }, [unitSystem]);
 
+  useEffect(() => {
+    saveCustomAirlinePolicies(customAirlinePolicies);
+  }, [customAirlinePolicies]);
+
+  // Detect shareable plan hash on initial load (non-destructive import prompt)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.location.hash.startsWith('#plan=')) return;
+    let cancelled = false;
+    void decodeSharePlanHash(window.location.hash).then((decoded) => {
+      if (!cancelled && decoded) {
+        setPendingSharedPlan(decoded);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Deterministic what-if suggestions for unpacked items or overweight loads
   const suggestions = useMemo(() => {
     if (tab !== 'packer' || isDragging) return [];
     if (unpackedInstanceIds.length === 0 && !collisions.weightLimitViolation) return [];
-    return computePackingSuggestions(bag, items, placements, collisions, unpackedInstanceIds, {
+    return computePackingSuggestions(bag, activeItems, placements, collisions, unpackedInstanceIds, {
       strategy,
       applyCompression,
       formatWeight: (g) => formatTotalWeight(g, unitSystem, 2),
@@ -312,7 +438,7 @@ export default function App() {
     tab,
     isDragging,
     bag,
-    items,
+    activeItems,
     placements,
     collisions,
     unpackedInstanceIds,
@@ -321,26 +447,55 @@ export default function App() {
     unitSystem,
   ]);
 
+  const buildCurrentSavedState = useCallback((): SavedState => {
+    const currentSlot: ParsedSecondaryBag = {
+      bag,
+      placements,
+      unpackedInstanceIds,
+      strategy,
+      applyCompression,
+      snapshots,
+    };
+    const bag1State = activeBagIndex === 0 ? currentSlot : otherBagState ?? currentSlot;
+    const bag2State = activeBagIndex === 1 ? currentSlot : otherBagState;
+    return {
+      bag: bag1State.bag,
+      items,
+      placements: bag1State.placements,
+      unpackedInstanceIds: bag1State.unpackedInstanceIds,
+      strategy: bag1State.strategy,
+      applyCompression: bag1State.applyCompression,
+      snapshots: bag1State.snapshots,
+      tripDuration,
+      secondaryBag: bag2State,
+      activeBagIndex,
+      packedChecklistIds: Array.from(packedChecklistIds),
+    };
+  }, [
+    bag,
+    placements,
+    unpackedInstanceIds,
+    strategy,
+    applyCompression,
+    snapshots,
+    activeBagIndex,
+    otherBagState,
+    items,
+    tripDuration,
+    packedChecklistIds,
+  ]);
+
   // Persist workspace locally (debounced)
   useEffect(() => {
     const timer = window.setTimeout(() => {
       try {
-        const data: SavedState = {
-          bag,
-          items,
-          placements,
-          unpackedInstanceIds,
-          strategy,
-          applyCompression,
-          snapshots,
-        };
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(buildCurrentSavedState()));
       } catch {
         // Ignore localStorage quota overflow when large photos are uploaded
       }
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [bag, items, placements, unpackedInstanceIds, strategy, applyCompression, snapshots]);
+  }, [buildCurrentSavedState]);
 
   const commitPlacements = useCallback((next: PlacedItem[], nextUnpacked?: string[]) => {
     const committed = commitHistorySnapshot(dragHistoryRef.current, next, 30);
@@ -356,7 +511,7 @@ export default function App() {
   const runPack = useCallback(
     (
       nextBag: BagSpec = bag,
-      nextItems: GearItem[] = items,
+      nextItems: GearItem[] = activeItems,
       nextStrategy: PackingStrategy = strategy,
       nextCompression: boolean = applyCompression,
       keepLocked = true
@@ -385,7 +540,7 @@ export default function App() {
       setStatusNotice(messages.length > 0 ? messages.join(' ') : null);
       commitPlacements(result.placements, result.unpackedInstanceIds);
     },
-    [bag, items, strategy, applyCompression, commitPlacements]
+    [bag, activeItems, strategy, applyCompression, commitPlacements]
   );
 
   // Playback timer
@@ -426,8 +581,8 @@ export default function App() {
     dragHistoryRef.current = { ...h, current: target, historyIndex: nextIdx, dragStartSnapshot: null };
     setHistoryIndex(nextIdx);
     setPlacements(target);
-    setUnpackedInstanceIds(computeUnpackedFromState(items, target));
-  }, [items]);
+    setUnpackedInstanceIds(computeUnpackedFromState(activeItems, target));
+  }, [activeItems]);
 
   const handleRedo = useCallback(() => {
     const h = dragHistoryRef.current;
@@ -437,8 +592,8 @@ export default function App() {
     dragHistoryRef.current = { ...h, current: target, historyIndex: nextIdx, dragStartSnapshot: null };
     setHistoryIndex(nextIdx);
     setPlacements(target);
-    setUnpackedInstanceIds(computeUnpackedFromState(items, target));
-  }, [items]);
+    setUnpackedInstanceIds(computeUnpackedFromState(activeItems, target));
+  }, [activeItems]);
 
   const handleMovePlacement = useCallback((instanceId: string, newPos: Vec3, newPocketId: string) => {
     const wasDragging = dragHistoryRef.current.dragStartSnapshot !== null;
@@ -554,30 +709,30 @@ export default function App() {
     (sg: PackingSuggestion) => {
       if (sg.kind === 'enable_compression') {
         setApplyCompression(true);
-        runPack(bag, items, strategy, true, false);
+        runPack(bag, activeItems, strategy, true, false);
         setStatusNotice('Enabled compression and re-packed.');
       } else if (sg.kind === 'switch_strategy' && sg.strategy) {
         setStrategy(sg.strategy);
-        runPack(bag, items, sg.strategy, applyCompression, false);
+        runPack(bag, activeItems, sg.strategy, applyCompression, false);
         setStatusNotice(`Switched strategy to ${sg.strategy} and re-packed.`);
       } else if (sg.kind === 'enable_rotation' && sg.itemId) {
-        const nextItems = items.map((it) =>
+        const nextAll = items.map((it) =>
           it.id === sg.itemId ? { ...it, allowRotation: true } : it
         );
-        setItems(nextItems);
-        runPack(bag, nextItems, strategy, applyCompression, false);
+        setItems(nextAll);
+        runPack(bag, itemsForBagSlot(nextAll, activeBagIndex), strategy, applyCompression, false);
         setStatusNotice('Allowed free rotation and re-packed.');
       } else if (sg.kind === 'mark_compressible' && sg.itemId) {
-        const nextItems = items.map((it) =>
+        const nextAll = items.map((it) =>
           it.id === sg.itemId ? { ...it, compressible: true, compressionRatio: 0.25 } : it
         );
-        setItems(nextItems);
+        setItems(nextAll);
         setApplyCompression(true);
-        runPack(bag, nextItems, strategy, true, false);
+        runPack(bag, itemsForBagSlot(nextAll, activeBagIndex), strategy, true, false);
         setStatusNotice('Marked item compressible (25%) and re-packed.');
       } else if (sg.kind === 'remove_heavy_item' && sg.itemId) {
-        const nextItems = items.filter((it) => it.id !== sg.itemId);
-        setItems(nextItems);
+        const nextAll = items.filter((it) => it.id !== sg.itemId);
+        setItems(nextAll);
         if (
           selectedInstanceId &&
           dragHistoryRef.current.current.some(
@@ -586,12 +741,250 @@ export default function App() {
         ) {
           setSelectedInstanceId(null);
         }
-        runPack(bag, nextItems, strategy, applyCompression, true);
+        runPack(bag, itemsForBagSlot(nextAll, activeBagIndex), strategy, applyCompression, true);
         setStatusNotice(sg.title);
       }
     },
-    [bag, items, strategy, applyCompression, selectedInstanceId, runPack]
+    [bag, items, activeItems, activeBagIndex, strategy, applyCompression, selectedInstanceId, runPack]
   );
+
+  // Multi-bag trip helpers
+  const loadSlotIntoActive = useCallback((slot: ParsedSecondaryBag) => {
+    dragHistoryRef.current = {
+      current: slot.placements,
+      history: [slot.placements],
+      historyIndex: 0,
+      dragStartSnapshot: null,
+    };
+    setBag(slot.bag);
+    setPlacements(slot.placements);
+    setUnpackedInstanceIds(slot.unpackedInstanceIds);
+    setStrategy(slot.strategy);
+    setApplyCompression(slot.applyCompression);
+    setSnapshots(slot.snapshots);
+    setHistory([slot.placements]);
+    setHistoryIndex(0);
+    setSelectedInstanceId(null);
+    setActivePocketId(null);
+    setPlaybackStepLimit(null);
+    setIsPlayingSequence(false);
+    setLockedConflicts([]);
+    setExcludedPocketIds([]);
+  }, []);
+
+  const handleSwitchBag = useCallback(
+    (targetIndex: 0 | 1) => {
+      if (targetIndex === activeBagIndex || !otherBagState) return;
+      const currentSnapshot: ParsedSecondaryBag = {
+        bag,
+        placements: dragHistoryRef.current.current,
+        unpackedInstanceIds,
+        strategy,
+        applyCompression,
+        snapshots,
+      };
+      const nextActive = otherBagState;
+      setOtherBagState(currentSnapshot);
+      setActiveBagIndex(targetIndex);
+      loadSlotIntoActive(nextActive);
+      requestCamera('iso');
+    },
+    [
+      activeBagIndex,
+      otherBagState,
+      bag,
+      unpackedInstanceIds,
+      strategy,
+      applyCompression,
+      snapshots,
+      loadSlotIntoActive,
+    ]
+  );
+
+  const handleAddSecondBag = useCallback(
+    (preset: BagSpec) => {
+      const cloned: BagSpec = {
+        ...preset,
+        id: `${preset.id}-bag2-${Date.now()}`,
+        pockets: preset.pockets.map((p) => ({ ...p })),
+      };
+      const currentSnapshot: ParsedSecondaryBag = {
+        bag,
+        placements: dragHistoryRef.current.current,
+        unpackedInstanceIds,
+        strategy,
+        applyCompression,
+        snapshots,
+      };
+      setOtherBagState(currentSnapshot);
+      setActiveBagIndex(1);
+      loadSlotIntoActive({
+        bag: cloned,
+        placements: [],
+        unpackedInstanceIds: [],
+        strategy: 'volume',
+        applyCompression: true,
+        snapshots: [],
+      });
+      setStatusNotice(`Added "${preset.name}" as Bag 2. Transfer gear from Items.`);
+      requestCamera('iso');
+    },
+    [bag, unpackedInstanceIds, strategy, applyCompression, snapshots, loadSlotIntoActive]
+  );
+
+  const handleRemoveSecondBag = useCallback(() => {
+    if (!otherBagState) return;
+    const bag1Slot = activeBagIndex === 0
+      ? {
+          bag,
+          placements: dragHistoryRef.current.current,
+          unpackedInstanceIds,
+          strategy,
+          applyCompression,
+          snapshots,
+        }
+      : otherBagState;
+    const mergedItems = items.map((it) => (it.bagId === 'bag-2' ? { ...it, bagId: 'bag-1' } : it));
+    const packed = run3DBinPacking(bag1Slot.bag, mergedItems, {
+      strategy: bag1Slot.strategy,
+      applyCompression: bag1Slot.applyCompression,
+      existingPlacements: [],
+    });
+    setItems(mergedItems);
+    setOtherBagState(null);
+    setActiveBagIndex(0);
+    loadSlotIntoActive({
+      ...bag1Slot,
+      placements: packed.placements,
+      unpackedInstanceIds: packed.unpackedInstanceIds,
+    });
+    setStatusNotice('Removed Bag 2 and moved all items back into Bag 1.');
+    requestCamera('iso');
+  }, [
+    otherBagState,
+    activeBagIndex,
+    bag,
+    unpackedInstanceIds,
+    strategy,
+    applyCompression,
+    snapshots,
+    items,
+    loadSlotIntoActive,
+  ]);
+
+  const handleMoveItemToOtherBag = useCallback(
+    (itemId: string) => {
+      if (!otherBagState) return;
+      const targetSlot: 0 | 1 = activeBagIndex === 0 ? 1 : 0;
+      const targetBagId = targetSlot === 0 ? 'bag-1' : 'bag-2';
+      const movedItem = items.find((it) => it.id === itemId);
+      if (!movedItem) return;
+
+      const nextAll = items.map((it) =>
+        it.id === itemId ? { ...it, bagId: targetBagId, preferredPocketId: 'auto' as const } : it
+      );
+      setItems(nextAll);
+
+      const nextActiveItems = itemsForBagSlot(nextAll, activeBagIndex);
+      const nextActivePlacements = dragHistoryRef.current.current.filter(
+        (p) => p.itemId !== itemId
+      );
+      if (
+        selectedInstanceId &&
+        dragHistoryRef.current.current.some(
+          (p) => p.instanceId === selectedInstanceId && p.itemId === itemId
+        )
+      ) {
+        setSelectedInstanceId(null);
+      }
+      commitPlacements(
+        nextActivePlacements,
+        computeUnpackedFromState(nextActiveItems, nextActivePlacements)
+      );
+
+      const nextOtherItems = itemsForBagSlot(nextAll, targetSlot);
+      const repackedOther = run3DBinPacking(otherBagState.bag, nextOtherItems, {
+        strategy: otherBagState.strategy,
+        applyCompression: otherBagState.applyCompression,
+        existingPlacements: otherBagState.placements,
+      });
+      setOtherBagState({
+        ...otherBagState,
+        placements: repackedOther.placements,
+        unpackedInstanceIds: repackedOther.unpackedInstanceIds,
+      });
+      setStatusNotice(`Moved "${movedItem.name}" to ${otherBagState.bag.name}.`);
+    },
+    [otherBagState, activeBagIndex, items, selectedInstanceId, commitPlacements]
+  );
+
+  const handleToggleChecklist = useCallback((instanceId: string) => {
+    setPackedChecklistIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(instanceId)) next.delete(instanceId);
+      else next.add(instanceId);
+      return next;
+    });
+  }, []);
+
+  const handleApplyImportedWorkspace = useCallback(
+    (ws: ParsedWorkspace & { tripDuration?: TripDuration; packedChecklistIds?: string[] }) => {
+      const bag1Items = itemsForBagSlot(ws.items, 0);
+      const bag1Placements =
+        ws.placements ??
+        run3DBinPacking(ws.bag, bag1Items, {
+          strategy: ws.strategy,
+          applyCompression: ws.applyCompression,
+        }).placements;
+      const bag1Slot: ParsedSecondaryBag = {
+        bag: ws.bag,
+        placements: bag1Placements,
+        unpackedInstanceIds: computeUnpackedFromState(bag1Items, bag1Placements),
+        strategy: ws.strategy,
+        applyCompression: ws.applyCompression,
+        snapshots: ws.snapshots,
+      };
+      setItems(ws.items);
+      if (ws.tripDuration) setTripDuration(ws.tripDuration);
+      setPackedChecklistIds(new Set(ws.packedChecklistIds ?? []));
+      if (ws.secondaryBag) {
+        setOtherBagState(ws.activeBagIndex === 1 ? bag1Slot : ws.secondaryBag);
+        setActiveBagIndex(ws.activeBagIndex === 1 ? 1 : 0);
+        loadSlotIntoActive(ws.activeBagIndex === 1 ? ws.secondaryBag : bag1Slot);
+      } else {
+        setOtherBagState(null);
+        setActiveBagIndex(0);
+        loadSlotIntoActive(bag1Slot);
+      }
+      requestCamera('iso');
+    },
+    [loadSlotIntoActive]
+  );
+
+  const handleBuildShareUrl = useCallback(async () => {
+    const state = buildCurrentSavedState();
+    return encodeSharePlanUrl({
+      v: 1,
+      savedAt: new Date().toISOString(),
+      tripDuration: state.tripDuration,
+      strategy: state.strategy,
+      applyCompression: state.applyCompression,
+      bag: state.bag,
+      items: state.items,
+      placements: state.placements,
+      unpackedInstanceIds: state.unpackedInstanceIds ?? [],
+      secondaryBag: state.secondaryBag
+        ? {
+            bag: state.secondaryBag.bag,
+            placements: state.secondaryBag.placements,
+            unpackedInstanceIds: state.secondaryBag.unpackedInstanceIds,
+            strategy: state.secondaryBag.strategy,
+            applyCompression: state.secondaryBag.applyCompression,
+          }
+        : undefined,
+      packedChecklistIds: state.packedChecklistIds,
+    });
+  }, [buildCurrentSavedState]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -707,7 +1100,7 @@ export default function App() {
           </div>
           <button
             type="button"
-            onClick={() => runPack(bag, items, strategy, applyCompression, true)}
+            onClick={() => runPack(bag, activeItems, strategy, applyCompression, true)}
             className="px-4 py-2 rounded-lg bg-[#EA580C] text-white text-xs font-semibold hover:bg-[#C2410C] active:scale-[0.99] transition-all whitespace-nowrap shrink-0"
           >
             Auto-Pack 3D
@@ -747,18 +1140,24 @@ export default function App() {
                   activePocketId={activePocketId}
                   showBagPhoto={showBagPhoto}
                   unitSystem={unitSystem}
+                  bagSlots={bagSlots}
+                  activeBagIndex={activeBagIndex}
+                  wornWeightG={wornWeightG}
+                  onSwitchBag={handleSwitchBag}
+                  onAddSecondBag={handleAddSecondBag}
+                  onRemoveSecondBag={handleRemoveSecondBag}
                   onToggleShowBagPhoto={() => setShowBagPhoto((v) => !v)}
                   onSelectPreset={(preset) => {
                     setBag(preset);
                     setActivePocketId(null);
                     setSelectedInstanceId(null);
-                    runPack(preset, items, strategy, applyCompression, false);
+                    runPack(preset, activeItems, strategy, applyCompression, false);
                     requestCamera('iso');
                   }}
                   onUpdateBag={(nextBag, repack) => {
                     setBag(nextBag);
                     if (repack) {
-                      runPack(nextBag, items, strategy, applyCompression, false);
+                      runPack(nextBag, activeItems, strategy, applyCompression, false);
                       requestCamera('iso');
                     }
                   }}
@@ -779,22 +1178,31 @@ export default function App() {
               {tab === 'items' && (
                 <ItemsPanel
                   bag={bag}
-                  items={items}
+                  items={activeItems}
+                  allTripItems={items}
                   libraryItems={library.items}
                   placements={placements}
                   unpackedInstanceIds={unpackedInstanceIds}
                   selectedInstanceId={selectedInstanceId}
                   unitSystem={unitSystem}
+                  hasSecondBag={Boolean(otherBagState)}
+                  otherBagName={otherBagState?.bag.name}
+                  tripDuration={tripDuration}
+                  onChangeTripDuration={setTripDuration}
+                  onMoveItemToOtherBag={handleMoveItemToOtherBag}
                   onAddItems={(newItems) => {
-                    const next = [...items, ...newItems];
-                    setItems(next);
-                    runPack(bag, next, strategy, applyCompression, true);
+                    const tagged = newItems.map((it) => ({ ...it, bagId: activeBagSlotId }));
+                    const nextAll = [...items, ...tagged];
+                    setItems(nextAll);
+                    runPack(bag, itemsForBagSlot(nextAll, activeBagIndex), strategy, applyCompression, true);
                   }}
                   onReplaceItems={(nextItems, label) => {
-                    setItems(nextItems);
+                    const tagged = nextItems.map((it) => ({ ...it, bagId: activeBagSlotId }));
+                    const nextAll = [...otherItems, ...tagged];
+                    setItems(nextAll);
                     setSelectedInstanceId(null);
-                    runPack(bag, nextItems, strategy, applyCompression, false);
-                    setStatusNotice(`Loaded "${label}" template (${nextItems.length} items).`);
+                    runPack(bag, tagged, strategy, applyCompression, false);
+                    setStatusNotice(`Loaded "${label}" template into ${bag.name}.`);
                   }}
                   onUpdateItem={(itemId, patch) => {
                     const dimEdited =
@@ -802,7 +1210,7 @@ export default function App() {
                       'height' in patch ||
                       'depth' in patch ||
                       'weightG' in patch;
-                    const next = items.map((it) => {
+                    const nextAll = items.map((it) => {
                       if (it.id !== itemId) return it;
                       const upgraded =
                         dimEdited &&
@@ -812,14 +1220,14 @@ export default function App() {
                           : {};
                       return { ...it, ...patch, ...upgraded };
                     });
-                    setItems(next);
-                    runPack(bag, next, strategy, applyCompression, true);
+                    setItems(nextAll);
+                    runPack(bag, itemsForBagSlot(nextAll, activeBagIndex), strategy, applyCompression, true);
                   }}
                   onDeleteItem={(itemId) => {
-                    const next = items.filter((it) => it.id !== itemId);
-                    setItems(next);
+                    const nextAll = items.filter((it) => it.id !== itemId);
+                    setItems(nextAll);
                     if (selectedItem?.id === itemId) setSelectedInstanceId(null);
-                    runPack(bag, next, strategy, applyCompression, true);
+                    runPack(bag, itemsForBagSlot(nextAll, activeBagIndex), strategy, applyCompression, true);
                   }}
                   onSaveItemToLibrary={(toSave) => {
                     setLibrary((prev) => upsertLibraryItem(prev, toSave));
@@ -856,16 +1264,18 @@ export default function App() {
                   playbackStepLimit={playbackStepLimit}
                   isPlayingSequence={isPlayingSequence}
                   unitSystem={unitSystem}
+                  wornWeightG={wornWeightG}
+                  tripTotalWeightG={tripTotalWeightG}
                   onChangeStrategy={(nextStrategy) => {
                     setStrategy(nextStrategy);
-                    runPack(bag, items, nextStrategy, applyCompression, true);
+                    runPack(bag, activeItems, nextStrategy, applyCompression, true);
                   }}
                   onToggleCompression={(nextComp) => {
                     setApplyCompression(nextComp);
-                    runPack(bag, items, strategy, nextComp, true);
+                    runPack(bag, activeItems, strategy, nextComp, true);
                   }}
                   onToggleSnapToGrid={setSnapToGrid}
-                  onRunAutoPack={() => runPack(bag, items, strategy, applyCompression, false)}
+                  onRunAutoPack={() => runPack(bag, activeItems, strategy, applyCompression, false)}
                   onDropAllGravity={handleDropAllGravity}
                   onSetPlaybackStep={(step) => {
                     setIsPlayingSequence(false);
@@ -879,7 +1289,8 @@ export default function App() {
               {tab === 'manifest' && (
                 <ManifestPanel
                   bag={bag}
-                  items={items}
+                  items={activeItems}
+                  allTripItems={items}
                   placements={placements}
                   unpackedInstanceIds={unpackedInstanceIds}
                   metrics={metrics}
@@ -887,6 +1298,34 @@ export default function App() {
                   applyCompression={applyCompression}
                   snapshots={snapshots}
                   unitSystem={unitSystem}
+                  checkedIds={packedChecklistIds}
+                  customAirlinePolicies={customAirlinePolicies}
+                  tripDuration={tripDuration}
+                  wornWeightG={wornWeightG}
+                  tripTotalWeightG={tripTotalWeightG}
+                  onToggleChecked={handleToggleChecklist}
+                  onClearChecked={() => setPackedChecklistIds(new Set())}
+                  onAddCustomAirlinePolicy={(policy) =>
+                    setCustomAirlinePolicies((prev) => [policy, ...prev])
+                  }
+                  onDeleteCustomAirlinePolicy={(id) =>
+                    setCustomAirlinePolicies((prev) => prev.filter((p) => p.id !== id))
+                  }
+                  onChangeTripDuration={setTripDuration}
+                  onAddSuggestedItem={(newItem) => {
+                    const nextAll = [...items, { ...newItem, bagId: activeBagSlotId }];
+                    setItems(nextAll);
+                    runPack(bag, itemsForBagSlot(nextAll, activeBagIndex), strategy, applyCompression, true);
+                    setStatusNotice(`Added "${newItem.name}" to ${bag.name}.`);
+                  }}
+                  onBuildShareUrl={handleBuildShareUrl}
+                  onBuildBackupJson={() =>
+                    JSON.stringify(
+                      { exportedAt: new Date().toISOString(), ...buildCurrentSavedState() },
+                      null,
+                      2
+                    )
+                  }
                   onSaveSnapshot={(label) => {
                     const snap: PackingSnapshot = {
                       id: `snap-${Date.now()}`,
@@ -906,7 +1345,7 @@ export default function App() {
                   }}
                   onLoadSnapshot={(snap) => {
                     setStrategy(snap.strategy);
-                    commitPlacements(snap.placements, computeUnpackedFromState(items, snap.placements));
+                    commitPlacements(snap.placements, computeUnpackedFromState(activeItems, snap.placements));
                   }}
                   onDeleteSnapshot={(snapId) => {
                     setSnapshots((prev) => prev.filter((s) => s.id !== snapId));
@@ -915,17 +1354,7 @@ export default function App() {
                     setSelectedInstanceId(id);
                   }}
                   onImportWorkspace={(ws) => {
-                    setBag(ws.bag);
-                    setItems(ws.items);
-                    setStrategy(ws.strategy);
-                    setApplyCompression(ws.applyCompression);
-                    setSnapshots(ws.snapshots);
-                    setSelectedInstanceId(null);
-                    if (ws.placements) {
-                      commitPlacements(ws.placements, computeUnpackedFromState(ws.items, ws.placements));
-                    } else {
-                      runPack(ws.bag, ws.items, ws.strategy, ws.applyCompression, false);
-                    }
+                    handleApplyImportedWorkspace(ws);
                     setStatusNotice(`Imported workspace backup "${ws.bag.name}".`);
                   }}
                   onCaptureScreenshot={() => captureScreenshotRef.current?.() ?? null}
@@ -939,7 +1368,7 @@ export default function App() {
         <main className="flex-1 min-w-0 h-full relative bg-[#ECEFF4]">
           <BabylonViewport
             bag={bag}
-            items={items}
+            items={activeItems}
             placements={placements}
             collisions={collisions}
             metrics={metrics}
@@ -953,6 +1382,7 @@ export default function App() {
             cutawayRatio={cutawayRatio}
             showLabels={showLabels}
             unitSystem={unitSystem}
+            dimmedInstanceIds={packedChecklistIds}
             captureRef={captureScreenshotRef}
             showGrid={showGrid}
             showCoG={showCoG}
@@ -962,6 +1392,39 @@ export default function App() {
             playbackStepLimit={playbackStepLimit}
             cameraPresetRequest={cameraPresetRequest}
           />
+
+          {/* Shared plan import banner */}
+          {pendingSharedPlan && (
+            <div className="no-print absolute top-14 left-1/2 -translate-x-1/2 z-20 max-w-[92%] px-3.5 py-2 rounded-xl bg-slate-900 text-white shadow-lg flex items-center gap-3 text-xs">
+              <span className="truncate">
+                Shared plan ready: <strong>{pendingSharedPlan.bag.name}</strong> (
+                {pendingSharedPlan.items.length} items
+                {pendingSharedPlan.secondaryBag ? ' · 2 bags' : ''})
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  handleApplyImportedWorkspace(pendingSharedPlan);
+                  setPendingSharedPlan(null);
+                  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+                  setStatusNotice(`Loaded shared packing plan "${pendingSharedPlan.bag.name}".`);
+                }}
+                className="px-2.5 py-1 rounded-md bg-[#EA580C] hover:bg-[#C2410C] font-semibold whitespace-nowrap shrink-0"
+              >
+                Import plan
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingSharedPlan(null);
+                  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+                }}
+                className="text-slate-300 hover:text-white whitespace-nowrap shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
 
           {/* Top-left floating camera & tool bar */}
           <div className="no-print absolute top-3.5 left-3.5 z-10 flex flex-wrap items-center gap-1.5 max-w-[calc(100%-260px)]">
@@ -974,6 +1437,25 @@ export default function App() {
               >
                 <PanelLeftOpen className="w-3.5 h-3.5" /> Panel
               </button>
+            )}
+
+            {otherBagState && (
+              <div className="h-8 p-0.5 rounded-lg bg-white/92 backdrop-blur-md border border-slate-200/90 shadow-sm flex items-center gap-0.5 text-[11px] font-semibold">
+                {bagSlots.map((slot) => (
+                  <button
+                    key={slot.index}
+                    type="button"
+                    onClick={() => handleSwitchBag(slot.index)}
+                    className={`px-2 h-full rounded-md transition-colors whitespace-nowrap ${
+                      activeBagIndex === slot.index
+                        ? 'bg-[#EA580C] text-white'
+                        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                    }`}
+                  >
+                    Bag {slot.index + 1}
+                  </button>
+                ))}
+              </div>
             )}
 
             <div className="h-8 p-0.5 rounded-lg bg-white/88 backdrop-blur-md border border-slate-200/90 shadow-sm flex items-center gap-0.5">
@@ -1167,6 +1649,16 @@ export default function App() {
               >
                 <ArrowDownToLine className="w-3.5 h-3.5" /> Drop
               </button>
+              {otherBagState && (
+                <button
+                  type="button"
+                  onClick={() => handleMoveItemToOtherBag(selectedItem.id)}
+                  title={`Transfer item to ${otherBagState.bag.name}`}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium whitespace-nowrap"
+                >
+                  <ArrowLeftRight className="w-3.5 h-3.5" /> To Bag {activeBagIndex === 0 ? 2 : 1}
+                </button>
+              )}
               {(collisions.collidingIds.has(selectedPlacement.instanceId) ||
                 collisions.boundaryIds.has(selectedPlacement.instanceId)) && (
                 <button
