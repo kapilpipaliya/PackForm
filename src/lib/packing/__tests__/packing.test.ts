@@ -11,9 +11,13 @@ import { getTripEssentialWarnings } from '../../tripEssentials.ts';
 import { decodeSharePlanHash, encodeSharePlanUrl } from '../../sharePlan.ts';
 import type { BagSpec, GearItem, PlacedItem } from '../../../types/packing.ts';
 import {
+  alignPlacementInPocket,
   buildPackingCsv,
   buildPackingMarkdown,
+  compactPocketPlacements,
   compareStrategies,
+  computeDropPreview,
+  computeMagneticSnap,
   computeMetrics,
   computePackingSuggestions,
   computeRotatedExtents,
@@ -22,9 +26,12 @@ import {
   findNearestValidPlacement,
   getEffectiveSize,
   getEmptyBagCenterOfMass,
+  nudgePlacement,
+  placeUnpackedItemInPocket,
   placementsActuallyOverlap,
   rotatePlacement90,
   run3DBinPacking,
+  swapPlacementsPositions,
   validateLockedPlacements,
   validatePocketGeometry,
 } from '../../binPacking.ts';
@@ -1890,3 +1897,202 @@ test('preserveExisting moves only the minimum unlocked item(s) when a new item r
   assert.equal(placedA.position.x, -10);
 });
 
+test('computeMagneticSnap snaps flush to walls and neighbor item edges and bypasses when requested', () => {
+  const bag = makeBag({ width: 34, height: 42, depth: 20 });
+  const pocket = bag.pockets[0]; // default width 30 (-15..15), depth 16 (-8..8), minY=1
+  const a = makeItem({ id: 'a', name: 'Cube A', width: 8, height: 8, depth: 8 });
+  const b = makeItem({ id: 'b', name: 'Cube B', width: 8, height: 8, depth: 8 });
+  const plA: PlacedItem = {
+    instanceId: 'a',
+    itemId: 'a',
+    copyIndex: 1,
+    pocketId: pocket.id,
+    position: { x: -11, y: 5, z: 0 }, // left face flush with -15, right face at -7
+    baseSize: { x: 8, y: 8, z: 8 },
+    size: { x: 8, y: 8, z: 8 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 1,
+    locked: false,
+    compressed: false,
+  };
+  const itemsById = new Map([
+    ['a', a],
+    ['b', b],
+  ]);
+
+  // Drag B close to A's right face (-7 + 4 = -3 center)
+  const snapNearItem = computeMagneticSnap({
+    x: -2.2,
+    y: 5,
+    z: 0.4,
+    size: { x: 8, y: 8, z: 8 },
+    instanceId: 'b',
+    pocket,
+    allPlacements: [plA],
+    itemsById,
+    snapThreshold: 1.25,
+    bypass: false,
+  });
+  assert.equal(snapNearItem.snappedX, true);
+  assert.equal(snapNearItem.x, -3);
+  assert.ok(snapNearItem.snapLabel?.includes('Cube A'));
+
+  // Bypass disables magnetic snap
+  const bypassed = computeMagneticSnap({
+    x: -2.2,
+    y: 5,
+    z: 0.4,
+    size: { x: 8, y: 8, z: 8 },
+    instanceId: 'b',
+    pocket,
+    allPlacements: [plA],
+    itemsById,
+    bypass: true,
+  });
+  assert.equal(bypassed.snappedX, false);
+  assert.equal(bypassed.x, -2.2);
+});
+
+test('computeDropPreview accurately detects stacking support and invalid overflow', () => {
+  const bag = makeBag({ width: 34, height: 42, depth: 20 });
+  const pocket = bag.pockets[0];
+  const a = makeItem({ id: 'a', name: 'Base Cube', width: 10, height: 8, depth: 10 });
+  const b = makeItem({ id: 'b', name: 'Top Cube', width: 8, height: 6, depth: 8 });
+  const plA: PlacedItem = {
+    instanceId: 'a',
+    itemId: 'a',
+    copyIndex: 1,
+    pocketId: pocket.id,
+    position: { x: 0, y: 5, z: 0 }, // top at y = 9
+    size: { x: 10, y: 8, z: 10 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 1,
+    locked: false,
+    compressed: false,
+  };
+  const plB: PlacedItem = {
+    instanceId: 'b',
+    itemId: 'b',
+    copyIndex: 1,
+    pocketId: pocket.id,
+    position: { x: 0, y: 20, z: 0 },
+    size: { x: 8, y: 6, z: 8 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 2,
+    locked: false,
+    compressed: false,
+  };
+  const itemsById = new Map([
+    ['a', a],
+    ['b', b],
+  ]);
+
+  const validStack = computeDropPreview(plB, [plA, plB], bag, itemsById);
+  assert.equal(validStack.valid, true);
+  assert.equal(validStack.supportName, 'Base Cube');
+  assert.equal(validStack.landingPos.y, 12); // 9 + 6/2
+
+  const outOfBounds = computeDropPreview(
+    { ...plB, position: { x: 40, y: 20, z: 0 } },
+    [plA, plB],
+    bag,
+    itemsById
+  );
+  assert.equal(outOfBounds.valid, false);
+});
+
+test('alignPlacementInPocket, nudgePlacement, compactPocketPlacements, swap, and placeUnpackedItemInPocket work cleanly', () => {
+  const bag = makeBag({
+    width: 34,
+    height: 34,
+    depth: 20,
+    pockets: [
+      {
+        id: 'main',
+        name: 'Main',
+        type: 'main',
+        width: 30,
+        height: 30,
+        depth: 16,
+        offsetX: 0,
+        offsetY: 1,
+        offsetZ: 0,
+        color: '#3B82F6',
+        accessPriority: 4,
+      },
+    ],
+  });
+  const a = makeItem({ id: 'a', name: 'A', width: 8, height: 8, depth: 8 });
+  const b = makeItem({ id: 'b', name: 'B', width: 8, height: 8, depth: 8 });
+  const c = makeItem({ id: 'c', name: 'C', width: 8, height: 8, depth: 8 });
+  const itemsById = new Map([
+    ['a', a],
+    ['b', b],
+    ['c', c],
+  ]);
+
+  const plA: PlacedItem = {
+    instanceId: 'a',
+    itemId: 'a',
+    copyIndex: 1,
+    pocketId: 'main',
+    position: { x: 2, y: 12, z: 2 },
+    size: { x: 8, y: 8, z: 8 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 1,
+    locked: false,
+    compressed: false,
+  };
+  const plB: PlacedItem = {
+    instanceId: 'b',
+    itemId: 'b',
+    copyIndex: 1,
+    pocketId: 'main',
+    position: { x: 10, y: 5, z: 0 },
+    size: { x: 8, y: 8, z: 8 },
+    rotationDeg: { x: 0, y: 0, z: 0 },
+    packOrder: 2,
+    locked: false,
+    compressed: false,
+  };
+
+  // Align left & settle to floor
+  const aligned = alignPlacementInPocket(plA, 'left', [plA, plB], bag, itemsById);
+  assert.equal(aligned.valid, true);
+  assert.equal(aligned.placement.position.x, -11); // -15 + 4
+  assert.equal(aligned.placement.position.y, 5); // 1 + 4
+
+  // Nudge clamps cleanly inside bounds
+  const nudged = nudgePlacement(aligned.placement, { x: -50 }, bag);
+  assert.equal(nudged.position.x, -11);
+
+  // Swap positions
+  const swapped = swapPlacementsPositions('a', 'b', [aligned.placement, plB], bag, itemsById);
+  assert.equal(swapped.valid, true);
+  assert.equal(swapped.placements.find((p) => p.instanceId === 'a')!.position.x, 10);
+  assert.equal(swapped.placements.find((p) => p.instanceId === 'b')!.position.x, -11);
+
+  // Compact pocket pulls unlocked items snug to back-left corner (B is closer to back wall so takes z=-4, A tucks right against it at z=4)
+  const compacted = compactPocketPlacements('main', [aligned.placement, plB], bag, itemsById);
+  assert.ok(compacted.movedCount >= 1);
+  assert.equal(compacted.placements.find((p) => p.instanceId === 'b')!.position.x, -11);
+  assert.equal(compacted.placements.find((p) => p.instanceId === 'b')!.position.z, -4); // -8 + 4
+  assert.equal(compacted.placements.find((p) => p.instanceId === 'a')!.position.x, -11);
+  assert.equal(compacted.placements.find((p) => p.instanceId === 'a')!.position.z, 4); // flush against B
+
+  // Place unpacked item C directly into main pocket
+  const placedC = placeUnpackedItemInPocket({
+    item: c,
+    pocketId: 'main',
+    allPlacements: compacted.placements,
+    bag,
+    itemsById,
+    applyCompression: false,
+  });
+  assert.equal(placedC.valid, true);
+  assert.equal(placedC.placedInstanceId, 'c');
+  assert.equal(placedC.placements.length, 3);
+  const col = detectCollisions(placedC.placements, bag, itemsById);
+  assert.equal(col.pairs.length, 0);
+  assert.equal(col.boundaries.length, 0);
+});

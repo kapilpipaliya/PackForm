@@ -5,6 +5,7 @@ import {
   BookmarkPlus,
   ChevronDown,
   ChevronRight,
+  GripVertical,
   Lock,
   Plus,
   Search,
@@ -61,6 +62,7 @@ interface ItemsPanelProps {
   onDeleteLibraryItem: (itemId: string) => void;
   onSelectInstance: (instanceId: string | null) => void;
   onToggleLock: (instanceId: string) => void;
+  onDropItemToPocket?: (itemId: string, pocketId: string) => void;
 }
 
 const SHAPES: Array<{ value: ItemShape; label: string }> = [
@@ -104,6 +106,7 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
   onDeleteLibraryItem,
   onSelectInstance,
   onToggleLock,
+  onDropItemToPocket,
 }) => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -113,6 +116,8 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
   const [showAddForm, setShowAddForm] = useState(false);
   const [showLibrary, setShowLibrary] = useState(false);
   const [lastDetectedCount, setLastDetectedCount] = useState<number | null>(null);
+  const [draggingItemId, setDraggingItemId] = useState<string | null>(null);
+  const [dropZoneId, setDropZoneId] = useState<string | null>(null);
 
   const [draft, setDraft] = useState({
     name: '',
@@ -539,6 +544,88 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
           </div>
         )}
 
+        {/* Interactive Pocket / Worn / Bag Drop Strip shown during drag */}
+        {draggingItemId && onDropItemToPocket && (
+          <div className="mb-2.5 rounded-lg border border-dashed border-[#EA580C] bg-[#EA580C]/5 p-2 space-y-1.5">
+            <div className="text-[10px] font-semibold uppercase tracking-wide text-[#C2410C]">
+              Drop onto a compartment or onto the 3D bag
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {bag.pockets.map((pk) => (
+                <div
+                  key={pk.id}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dropZoneId !== pk.id) setDropZoneId(pk.id);
+                  }}
+                  onDragLeave={() => setDropZoneId((z) => (z === pk.id ? null : z))}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const id = e.dataTransfer.getData('application/x-packform-item') || draggingItemId;
+                    setDraggingItemId(null);
+                    setDropZoneId(null);
+                    if (id) onDropItemToPocket(id, pk.id);
+                  }}
+                  className={`px-2 py-1 rounded-md border text-[11px] font-medium transition-colors cursor-copy ${
+                    dropZoneId === pk.id
+                      ? 'border-[#EA580C] bg-[#EA580C] text-white'
+                      : 'border-slate-300 bg-white text-slate-700'
+                  }`}
+                >
+                  {pk.name}
+                </div>
+              ))}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dropZoneId !== '__worn__') setDropZoneId('__worn__');
+                }}
+                onDragLeave={() => setDropZoneId((z) => (z === '__worn__' ? null : z))}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const id = e.dataTransfer.getData('application/x-packform-item') || draggingItemId;
+                  setDraggingItemId(null);
+                  setDropZoneId(null);
+                  if (id) onUpdateItem(id, { wornOnPerson: true });
+                }}
+                className={`px-2 py-1 rounded-md border text-[11px] font-medium transition-colors cursor-copy ${
+                  dropZoneId === '__worn__'
+                    ? 'border-teal-600 bg-teal-600 text-white'
+                    : 'border-teal-200 bg-teal-50 text-teal-800'
+                }`}
+              >
+                Worn on person
+              </div>
+              {hasSecondBag && onMoveItemToOtherBag && (
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dropZoneId !== '__other__') setDropZoneId('__other__');
+                  }}
+                  onDragLeave={() => setDropZoneId((z) => (z === '__other__' ? null : z))}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const id = e.dataTransfer.getData('application/x-packform-item') || draggingItemId;
+                    setDraggingItemId(null);
+                    setDropZoneId(null);
+                    if (id) onMoveItemToOtherBag(id);
+                  }}
+                  className={`px-2 py-1 rounded-md border text-[11px] font-medium transition-colors cursor-copy ${
+                    dropZoneId === '__other__'
+                      ? 'border-slate-900 bg-slate-900 text-white'
+                      : 'border-slate-300 bg-slate-100 text-slate-800'
+                  }`}
+                >
+                  → {otherBagName ?? 'Bag 2'}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Item cards */}
         <div className="space-y-1.5">
           {filteredItems.length === 0 ? (
@@ -565,15 +652,35 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
               return (
                 <div
                   key={item.id}
-                  className={`rounded-lg border bg-white transition-colors ${
-                    isSelected
+                  draggable={!isWorn}
+                  onDragStart={(e) => {
+                    e.dataTransfer.setData('application/x-packform-item', item.id);
+                    e.dataTransfer.effectAllowed = 'move';
+                    setDraggingItemId(item.id);
+                  }}
+                  onDragEnd={() => {
+                    setDraggingItemId(null);
+                    setDropZoneId(null);
+                  }}
+                  className={`rounded-lg border bg-white transition-all ${
+                    draggingItemId === item.id
+                      ? 'border-[#EA580C] opacity-55 shadow-sm'
+                      : isSelected
                       ? 'border-[#EA580C]'
                       : isAnyUnpacked
                       ? 'border-amber-300'
                       : 'border-slate-200'
                   }`}
                 >
-                  <div className="flex items-center gap-2 px-2.5 py-2">
+                  <div className="flex items-center gap-1.5 pl-1.5 pr-2 py-2">
+                    <span
+                      title="Drag onto a pocket or the 3D bag"
+                      className={`text-slate-300 shrink-0 ${
+                        isWorn ? 'opacity-25' : 'cursor-grab active:cursor-grabbing hover:text-slate-500'
+                      }`}
+                    >
+                      <GripVertical className="w-3.5 h-3.5" />
+                    </span>
                     <button
                       type="button"
                       onClick={() => {
@@ -633,7 +740,24 @@ export const ItemsPanel: React.FC<ItemsPanelProps> = ({
                           )}
                         </div>
                       </div>
-                      {isAnyUnpacked && (
+                      {isAnyUnpacked && onDropItemToPocket && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const targetPk =
+                              item.preferredPocketId !== 'auto'
+                                ? item.preferredPocketId
+                                : bag.pockets[0]?.id ?? 'main';
+                            onDropItemToPocket(item.id, targetPk);
+                          }}
+                          title="Try placing this item into the bag"
+                          className="px-1.5 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 text-[10px] font-semibold shrink-0"
+                        >
+                          Place
+                        </button>
+                      )}
+                      {isAnyUnpacked && !onDropItemToPocket && (
                         <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                       )}
                       {isExpanded ? (

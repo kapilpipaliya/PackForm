@@ -39,3 +39,16 @@ export {
   type PackingSuggestion,
   type PackingSuggestionKind,
 } from './packing/suggestions';
+export {
+  alignPlacementInPocket,
+  compactPocketPlacements,
+  computeDropPreview,
+  computeMagneticSnap,
+  nudgePlacement,
+  placeUnpackedItemInPocket,
+  swapPlacementsPositions,
+  type AlignMode,
+  type DropPreviewResult,
+  type MagneticSnapResult,
+} from './packing/dragAssist';
+

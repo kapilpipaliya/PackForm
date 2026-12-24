@@ -36,7 +36,11 @@ import type {
 } from '../types/packing';
 import {
   boxGapDistance,
+  computeDropPreview,
+  computeMagneticSnap,
+  dropItemToSurfaceDetailed,
   findNearestPocketId,
+  findNearestValidPlacement,
   getBagEffectiveOuterDimensions,
   getBoxFromPlacement,
   getPocketBounds,
@@ -75,6 +79,10 @@ interface BabylonViewportProps {
   showLabels?: boolean;
   unitSystem?: UnitSystem;
   dimmedInstanceIds?: Set<string>;
+  autoDropOnRelease?: boolean;
+  swapSourceInstanceId?: string | null;
+  onDropItemFromSidebar?: (itemId: string, pocketId: string, targetPos?: Vec3) => void;
+  onDragStatusNotice?: (msg: string | null) => void;
   captureRef?: React.MutableRefObject<(() => string | null) | null>;
 }
 
@@ -349,6 +357,10 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
   showLabels = false,
   unitSystem = 'metric',
   dimmedInstanceIds,
+  autoDropOnRelease = true,
+  swapSourceInstanceId = null,
+  onDropItemFromSidebar,
+  onDragStatusNotice,
   captureRef,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -374,6 +386,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
   };
   const [webglError, setWebglError] = useState<string | null>(null);
   const [shiftHeld, setShiftHeld] = useState(false);
+  const [isSidebarDragOver, setIsSidebarDragOver] = useState(false);
 
   const sceneRef = useRef<Scene | null>(null);
   const cameraRef = useRef<ArcRotateCamera | null>(null);
@@ -396,19 +409,27 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
   // Keep latest callbacks/flags inside refs for drag handlers
   const callbacksRef = useRef({
     bag,
+    items,
+    placements,
     onSelectInstance,
     onMovePlacement,
     onDragEnd,
+    onDragStatusNotice,
     snapToGrid,
+    autoDropOnRelease,
     explodeAmount,
     unitSystem,
   });
   callbacksRef.current = {
     bag,
+    items,
+    placements,
     onSelectInstance,
     onMovePlacement,
     onDragEnd,
+    onDragStatusNotice,
     snapToGrid,
+    autoDropOnRelease,
     explodeAmount,
     unitSystem,
   };
@@ -416,24 +437,64 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
   const dragBehaviorsRef = useRef<Map<string, PointerDragBehavior>>(new Map());
   const itemMeshMapRef = useRef<Map<string, Mesh>>(new Map());
   const draggingInstanceRef = useRef<string | null>(null);
+  const dragStartStateRef = useRef<{
+    instanceId: string;
+    pos: Vec3;
+    pocketId: string;
+    locked: boolean;
+  } | null>(null);
+  const dragCanceledRef = useRef(false);
+  const altHeldRef = useRef(false);
   const photoTexCacheRef = useRef<Map<string, Texture>>(new Map());
   const procTexCacheRef = useRef<Map<string, DynamicTexture>>(new Map());
   const dragRafRef = useRef<number | null>(null);
   const pendingDragRef = useRef<{ instanceId: string; pos: Vec3; pocketId: string } | null>(null);
 
-  // Track Shift key for live vertical dragging
+  // Track Shift (vertical lift), Alt (free unsnapped drag), and Escape (cancel active drag)
   useEffect(() => {
     const onDown = (e: KeyboardEvent) => {
       if (e.key === 'Shift') setShiftHeld(true);
+      if (e.key === 'Alt') altHeldRef.current = true;
+      if (e.key === 'Escape' && draggingInstanceRef.current && dragStartStateRef.current) {
+        const start = dragStartStateRef.current;
+        dragCanceledRef.current = true;
+        if (dragRafRef.current !== null) {
+          cancelAnimationFrame(dragRafRef.current);
+          dragRafRef.current = null;
+        }
+        pendingDragRef.current = null;
+        const m = itemMeshMapRef.current.get(start.instanceId);
+        const curBag = callbacksRef.current.bag;
+        const pk = curBag.pockets.find((p) => p.id === start.pocketId);
+        const exp = pk ? getPocketExplodeOffset(pk, curBag, callbacksRef.current.explodeAmount) : Vector3.Zero();
+        if (m) {
+          m.position.set(start.pos.x + exp.x, start.pos.y + exp.y, start.pos.z + exp.z);
+        }
+        if (dragGuidesRootRef.current) {
+          dragGuidesRootRef.current.getChildren().forEach((c) => c.dispose(false, true));
+        }
+        if (dragHudRef.current) {
+          dragHudRef.current.style.opacity = '0';
+        }
+        callbacksRef.current.onMovePlacement(start.instanceId, start.pos, start.pocketId);
+        callbacksRef.current.onDragStatusNotice?.('Drag canceled — restored previous spot.');
+      }
     };
     const onUp = (e: KeyboardEvent) => {
       if (e.key === 'Shift') setShiftHeld(false);
+      if (e.key === 'Alt') altHeldRef.current = false;
+    };
+    const onBlur = () => {
+      setShiftHeld(false);
+      altHeldRef.current = false;
     };
     window.addEventListener('keydown', onDown);
     window.addEventListener('keyup', onUp);
+    window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('keydown', onDown);
       window.removeEventListener('keyup', onUp);
+      window.removeEventListener('blur', onBlur);
     };
   }, []);
 
@@ -1124,117 +1185,236 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
         dragBehavior.moveAttached = true;
 
         dragBehavior.onDragStartObservable.add(() => {
+          const curPl = callbacksRef.current.placements.find((p) => p.instanceId === pl.instanceId);
+          dragCanceledRef.current = false;
           draggingInstanceRef.current = pl.instanceId;
+          if (curPl) {
+            dragStartStateRef.current = {
+              instanceId: pl.instanceId,
+              pos: { ...curPl.position },
+              pocketId: curPl.pocketId,
+              locked: curPl.locked,
+            };
+          } else {
+            dragStartStateRef.current = null;
+          }
           callbacksRef.current.onSelectInstance(pl.instanceId);
           cameraRef.current?.detachControl();
+          if (curPl?.locked) {
+            callbacksRef.current.onDragStatusNotice?.('Item is locked — press L or unlock to move.');
+            if (dragHudRef.current) {
+              dragHudRef.current.style.opacity = '1';
+              dragHudRef.current.textContent = 'Locked item — press L or unlock to move';
+            }
+          }
         });
 
         dragBehavior.onDragObservable.add(() => {
           const curBag = callbacksRef.current.bag;
-          const snap = callbacksRef.current.snapToGrid;
           const expAmt = callbacksRef.current.explodeAmount;
+          const startState = dragStartStateRef.current;
+
+          // Keep locked items pinned where they are
+          if (startState?.locked || dragCanceledRef.current) {
+            if (startState) {
+              const lkPk = curBag.pockets.find((p) => p.id === startState.pocketId);
+              const lkExp = lkPk ? getPocketExplodeOffset(lkPk, curBag, expAmt) : Vector3.Zero();
+              mesh.position.set(
+                startState.pos.x + lkExp.x,
+                startState.pos.y + lkExp.y,
+                startState.pos.z + lkExp.z
+              );
+            }
+            return;
+          }
+
+          const curPlacements = callbacksRef.current.placements;
+          const curPl = curPlacements.find((p) => p.instanceId === pl.instanceId);
+          if (!curPl) return;
+          const curItemsMap = new Map(callbacksRef.current.items.map((it) => [it.id, it]));
+          const snap = callbacksRef.current.snapToGrid;
           const meshPos = mesh.position;
 
           const curPocket = curBag.pockets.find((p) => p.id === mesh.metadata?.pocketId);
           const curExp = curPocket ? getPocketExplodeOffset(curPocket, curBag, expAmt) : Vector3.Zero();
-          let bx = meshPos.x - curExp.x;
+          const rawBx = meshPos.x - curExp.x;
           let by = meshPos.y - curExp.y;
-          let bz = meshPos.z - curExp.z;
-
-          if (snap) {
-            bx = Math.round(bx * 2) / 2;
-            by = Math.round(by * 2) / 2;
-            bz = Math.round(bz * 2) / 2;
-          }
+          const rawBz = meshPos.z - curExp.z;
 
           const halfY = (mesh.metadata?.halfY as number) || 1;
           if (by < halfY) by = halfY;
+          if (snap) {
+            by = Math.round(by * 2) / 2;
+          }
 
           const newPocketId =
             expAmt > 0.05
               ? (mesh.metadata?.pocketId as string) || curBag.pockets[0]?.id || 'main'
-              : findNearestPocketId({ x: bx, y: by, z: bz }, curBag);
+              : findNearestPocketId({ x: rawBx, y: by, z: rawBz }, curBag);
 
-          // Imperative real-time snap/alignment guides (zero React re-renders during drag)
-          const gRoot = dragGuidesRootRef.current;
           const activePocket = curBag.pockets.find((p) => p.id === newPocketId);
+          let bx = rawBx;
+          let bz = rawBz;
+          let snapLabel: string | null = null;
+          let guideX: number | null = null;
+          let guideZ: number | null = null;
+
+          if (activePocket) {
+            const mag = computeMagneticSnap({
+              x: rawBx,
+              y: by,
+              z: rawBz,
+              size: curPl.size,
+              instanceId: pl.instanceId,
+              pocket: activePocket,
+              allPlacements: curPlacements,
+              itemsById: curItemsMap,
+              gridStep: snap ? 0.5 : 0,
+              snapThreshold: 1.25,
+              bypass: altHeldRef.current,
+            });
+            bx = mag.x;
+            bz = mag.z;
+            snapLabel = mag.snapLabel;
+            guideX = mag.guideX;
+            guideZ = mag.guideZ;
+
+            // Snap mesh visually to exact magnetic target so mesh, guides, and cage match 1:1
+            const activeExp = getPocketExplodeOffset(activePocket, curBag, expAmt);
+            mesh.position.set(bx + activeExp.x, by + activeExp.y, bz + activeExp.z);
+          }
+
+          // Imperative real-time landing ghost + magnetic snap planes + guides (zero React re-renders)
+          const gRoot = dragGuidesRootRef.current;
           if (gRoot && activePocket) {
             gRoot.getChildren().forEach((c) => c.dispose(false, true));
             const gExp = getPocketExplodeOffset(activePocket, curBag, expAmt);
             const pb = getPocketBounds(activePocket);
-            const hx = (mesh.metadata?.halfX as number) || 1;
-            const hz = (mesh.metadata?.halfZ as number) || 1;
+            const preview = computeDropPreview(
+              { ...curPl, pocketId: newPocketId, position: { x: bx, y: by, z: bz } },
+              curPlacements,
+              curBag,
+              curItemsMap
+            );
 
-            const floorY = pb.minY + gExp.y;
             const curY = by + gExp.y;
             const curX = bx + gExp.x;
             const curZ = bz + gExp.z;
+            const landY = preview.landingPos.y + gExp.y;
 
-            // Vertical plumb down to pocket floor
-            const plumb = MeshBuilder.CreateLines(
-              'dragPlumb',
+            // 1. Live translucent landing ghost box on exact floor/stack surface
+            const ghost = MeshBuilder.CreateBox(
+              'dragLandingGhost',
               {
-                points: [
-                  new Vector3(curX, curY - halfY, curZ),
-                  new Vector3(curX, floorY, curZ),
-                ],
+                width: curPl.size.x,
+                height: Math.max(0.4, curPl.size.y),
+                depth: curPl.size.z,
               },
               scene
             );
-            plumb.color = new Color3(0.92, 0.35, 0.05);
-            plumb.alpha = 0.85;
-            plumb.isPickable = false;
-            plumb.parent = gRoot;
+            ghost.position.set(curX, landY, curZ);
+            const ghostMat = new StandardMaterial('dragLandingGhostMat', scene);
+            const gCol = preview.valid
+              ? new Color3(0.06, 0.72, 0.5)
+              : new Color3(0.92, 0.22, 0.22);
+            ghostMat.diffuseColor = gCol;
+            ghostMat.emissiveColor = gCol;
+            ghostMat.alpha = Math.abs(curY - landY) > 0.35 || !preview.valid ? 0.26 : 0.14;
+            ghost.material = ghostMat;
+            ghost.isPickable = false;
+            ghost.parent = gRoot;
 
-            const leftGap = bx - hx - pb.minX;
-            const rightGap = pb.maxX - (bx + hx);
-            const backGap = bz - hz - pb.minZ;
-            const frontGap = pb.maxZ - (bz + hz);
-            const flushX = Math.abs(leftGap) <= 0.4 || Math.abs(rightGap) <= 0.4;
-            const flushZ = Math.abs(backGap) <= 0.4 || Math.abs(frontGap) <= 0.4;
-
-            const xGuide = MeshBuilder.CreateLines(
-              'dragGuideX',
-              {
-                points: [
-                  new Vector3(pb.minX + gExp.x, curY, curZ),
-                  new Vector3(pb.maxX + gExp.x, curY, curZ),
-                ],
-              },
-              scene
+            const ghostEdges = createWireBoxLines(
+              'dragLandingEdges',
+              curPl.size.x,
+              Math.max(0.4, curPl.size.y),
+              curPl.size.z,
+              preview.valid ? new Color3(0.02, 0.55, 0.38) : new Color3(0.86, 0.12, 0.12),
+              scene,
+              0.9
             );
-            xGuide.color = flushX ? new Color3(0.92, 0.35, 0.05) : new Color3(0.39, 0.45, 0.55);
-            xGuide.alpha = flushX ? 0.95 : 0.45;
-            xGuide.isPickable = false;
-            xGuide.parent = gRoot;
+            ghostEdges.position.set(curX, landY, curZ);
+            ghostEdges.parent = gRoot;
 
-            const zGuide = MeshBuilder.CreateLines(
-              'dragGuideZ',
-              {
-                points: [
-                  new Vector3(curX, curY, pb.minZ + gExp.z),
-                  new Vector3(curX, curY, pb.maxZ + gExp.z),
-                ],
-              },
-              scene
-            );
-            zGuide.color = flushZ ? new Color3(0.92, 0.35, 0.05) : new Color3(0.39, 0.45, 0.55);
-            zGuide.alpha = flushZ ? 0.95 : 0.45;
-            zGuide.isPickable = false;
-            zGuide.parent = gRoot;
+            // 2. Vertical plumb line down to landing surface
+            if (curY - landY > 0.3) {
+              const plumb = MeshBuilder.CreateLines(
+                'dragPlumb',
+                {
+                  points: [
+                    new Vector3(curX, curY - halfY, curZ),
+                    new Vector3(curX, landY - halfY, curZ),
+                  ],
+                },
+                scene
+              );
+              plumb.color = preview.valid
+                ? new Color3(0.06, 0.72, 0.5)
+                : new Color3(0.92, 0.22, 0.22);
+              plumb.alpha = 0.9;
+              plumb.isPickable = false;
+              plumb.parent = gRoot;
+            }
+
+            // 3. Highlighted magnetic snap alignment lines along exact snapped edge
+            if (guideX !== null) {
+              const gxLine = MeshBuilder.CreateLines(
+                'dragSnapLineX',
+                {
+                  points: [
+                    new Vector3(guideX + gExp.x, pb.minY + gExp.y + 0.15, pb.minZ + gExp.z),
+                    new Vector3(guideX + gExp.x, pb.minY + gExp.y + 0.15, pb.maxZ + gExp.z),
+                    new Vector3(guideX + gExp.x, pb.maxY + gExp.y, pb.maxZ + gExp.z),
+                    new Vector3(guideX + gExp.x, pb.maxY + gExp.y, pb.minZ + gExp.z),
+                    new Vector3(guideX + gExp.x, pb.minY + gExp.y + 0.15, pb.minZ + gExp.z),
+                  ],
+                },
+                scene
+              );
+              gxLine.color = new Color3(0.92, 0.35, 0.05);
+              gxLine.alpha = 0.95;
+              gxLine.isPickable = false;
+              gxLine.parent = gRoot;
+            }
+            if (guideZ !== null) {
+              const gzLine = MeshBuilder.CreateLines(
+                'dragSnapLineZ',
+                {
+                  points: [
+                    new Vector3(pb.minX + gExp.x, pb.minY + gExp.y + 0.15, guideZ + gExp.z),
+                    new Vector3(pb.maxX + gExp.x, pb.minY + gExp.y + 0.15, guideZ + gExp.z),
+                    new Vector3(pb.maxX + gExp.x, pb.maxY + gExp.y, guideZ + gExp.z),
+                    new Vector3(pb.minX + gExp.x, pb.maxY + gExp.y, guideZ + gExp.z),
+                    new Vector3(pb.minX + gExp.x, pb.minY + gExp.y + 0.15, guideZ + gExp.z),
+                  ],
+                },
+                scene
+              );
+              gzLine.color = new Color3(0.92, 0.35, 0.05);
+              gzLine.alpha = 0.95;
+              gzLine.isPickable = false;
+              gzLine.parent = gRoot;
+            }
 
             if (dragHudRef.current) {
               const u = callbacksRef.current.unitSystem;
-              const clearY = Math.max(0, by - halfY - pb.minY);
-              const nearestWall = Math.min(
-                Math.abs(leftGap),
-                Math.abs(rightGap),
-                Math.abs(backGap),
-                Math.abs(frontGap)
-              );
-              const snapNote = flushX || flushZ ? ' · Wall snap' : '';
+              const clearY = Math.max(0, preview.landingPos.y - halfY - pb.minY);
+              const parts: string[] = [activePocket.name];
+              if (preview.supportName) {
+                parts.push(`On ${preview.supportName}`);
+              } else {
+                parts.push(`H ${formatLength(clearY, u)}`);
+              }
+              if (snapLabel) parts.push(`Snap: ${snapLabel}`);
+              if (!preview.valid && preview.reason) {
+                parts.push(preview.reason);
+              }
+              parts.push('Shift: Lift · Alt: Free · Esc: Cancel');
               dragHudRef.current.style.opacity = '1';
-              dragHudRef.current.textContent = `${activePocket.name} · H ${formatLength(clearY, u)} · Wall ${formatLength(nearestWall, u)}${snapNote}`;
+              dragHudRef.current.textContent = parts.join(' · ');
+              dragHudRef.current.style.backgroundColor = preview.valid
+                ? 'rgba(15, 23, 42, 0.92)'
+                : 'rgba(153, 27, 27, 0.94)';
             }
           }
 
@@ -1270,12 +1450,71 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
           }
           if (dragHudRef.current) {
             dragHudRef.current.style.opacity = '0';
+            dragHudRef.current.style.backgroundColor = 'rgba(15, 23, 42, 0.92)';
           }
+
+          const startState = dragStartStateRef.current;
+          dragStartStateRef.current = null;
+          const wasCanceled = dragCanceledRef.current;
+          dragCanceledRef.current = false;
+
           const pending = pendingDragRef.current;
           pendingDragRef.current = null;
-          if (pending) {
-            callbacksRef.current.onMovePlacement(pending.instanceId, pending.pos, pending.pocketId);
+
+          if (!wasCanceled && !startState?.locked) {
+            const curBag = callbacksRef.current.bag;
+            const curPlacements = callbacksRef.current.placements;
+            const curPl = curPlacements.find((p) => p.instanceId === pl.instanceId);
+            const targetPos = pending?.pos ?? curPl?.position;
+            const targetPocketId = pending?.pocketId ?? curPl?.pocketId;
+
+            if (
+              callbacksRef.current.autoDropOnRelease &&
+              curPl &&
+              targetPos &&
+              targetPocketId
+            ) {
+              const curItemsMap = new Map(callbacksRef.current.items.map((it) => [it.id, it]));
+              const seed = { ...curPl, position: targetPos, pocketId: targetPocketId };
+              const dropped = dropItemToSurfaceDetailed(seed, curPlacements, curBag, curItemsMap);
+              if (dropped.valid) {
+                callbacksRef.current.onMovePlacement(
+                  pl.instanceId,
+                  dropped.placement.position,
+                  dropped.placement.pocketId
+                );
+                callbacksRef.current.onDragStatusNotice?.(null);
+              } else {
+                const resolved = findNearestValidPlacement(seed, curPlacements, curBag, curItemsMap);
+                if (resolved.valid) {
+                  callbacksRef.current.onMovePlacement(
+                    pl.instanceId,
+                    resolved.placement.position,
+                    resolved.placement.pocketId
+                  );
+                  callbacksRef.current.onDragStatusNotice?.('Snapped to nearest open spot.');
+                } else {
+                  if (pending) {
+                    callbacksRef.current.onMovePlacement(
+                      pending.instanceId,
+                      pending.pos,
+                      pending.pocketId
+                    );
+                  }
+                  callbacksRef.current.onDragStatusNotice?.(
+                    resolved.reason ?? 'Item overlaps or sits outside pocket bounds.'
+                  );
+                }
+              }
+            } else if (pending) {
+              callbacksRef.current.onMovePlacement(
+                pending.instanceId,
+                pending.pos,
+                pending.pocketId
+              );
+            }
           }
+
           draggingInstanceRef.current = null;
           const canvas = scene.getEngine().getRenderingCanvas();
           if (canvas && cameraRef.current) {
@@ -1435,13 +1674,24 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
       const isFragileWarn = collisions.fragileViolationIds.has(pl.instanceId);
       const isUnstable = collisions.unstableIds.has(pl.instanceId);
       const isSelected = selectedInstanceId === pl.instanceId;
-      if (!isColliding && !isOutOfBounds && !isFragileWarn && !isUnstable && !isSelected && !pl.locked) {
+      const isSwapSource = swapSourceInstanceId === pl.instanceId;
+      if (
+        !isColliding &&
+        !isOutOfBounds &&
+        !isFragileWarn &&
+        !isUnstable &&
+        !isSelected &&
+        !isSwapSource &&
+        !pl.locked
+      ) {
         continue;
       }
 
       const pocket = pocketMap.get(pl.pocketId);
       const exp = pocket ? getPocketExplodeOffset(pocket, bag, explodeAmount) : Vector3.Zero();
-      const wireColor = isColliding
+      const wireColor = isSwapSource
+        ? new Color3(0.05, 0.58, 0.53)
+        : isColliding
         ? new Color3(0.92, 0.12, 0.12)
         : isOutOfBounds || isFragileWarn
         ? new Color3(0.95, 0.38, 0.05)
@@ -1458,7 +1708,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
         pl.size.z + 0.45,
         wireColor,
         scene,
-        isSelected || isColliding ? 0.98 : 0.65
+        isSelected || isColliding || isSwapSource ? 0.98 : 0.65
       );
       wBox.position.set(pl.position.x + exp.x, pl.position.y + exp.y, pl.position.z + exp.z);
       wBox.parent = overlayRoot;
@@ -1594,7 +1844,7 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
         }
       }
     }
-  }, [collisions, placements, bag, explodeAmount, playbackStepLimit, selectedInstanceId]);
+  }, [collisions, placements, bag, explodeAmount, playbackStepLimit, selectedInstanceId, swapSourceInstanceId]);
 
   // Center of Gravity plumb marker
   useEffect(() => {
@@ -1660,17 +1910,81 @@ export const BabylonViewport: React.FC<BabylonViewportProps> = ({
 
   const itemById = new Map(items.map((it) => [it.id, it]));
 
+  const handleViewportDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!onDropItemFromSidebar) return;
+    if (e.dataTransfer.types.includes('application/x-packform-item')) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      if (!isSidebarDragOver) setIsSidebarDragOver(true);
+    }
+  };
+
+  const handleViewportDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    setIsSidebarDragOver(false);
+  };
+
+  const handleViewportDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    setIsSidebarDragOver(false);
+    if (!onDropItemFromSidebar) return;
+    const itemId = e.dataTransfer.getData('application/x-packform-item');
+    if (!itemId) return;
+    e.preventDefault();
+
+    const scene = sceneRef.current;
+    const canvas = canvasRef.current;
+    let targetPocketId = bag.pockets[0]?.id ?? 'main';
+    let targetPos: Vec3 | undefined;
+
+    if (scene && canvas) {
+      const rect = canvas.getBoundingClientRect();
+      const px = e.clientX - rect.left;
+      const py = e.clientY - rect.top;
+      const pick = scene.pick(px, py, (m) => m.isPickable && m.name.startsWith('item_'));
+      if (pick?.hit && pick.pickedPoint) {
+        const pt = pick.pickedPoint;
+        targetPocketId = findNearestPocketId({ x: pt.x, y: pt.y, z: pt.z }, bag);
+        targetPos = { x: pt.x, y: pt.y + 4, z: pt.z };
+      } else {
+        const ray = scene.createPickingRay(px, py, Matrix.Identity(), cameraRef.current ?? null);
+        // Intersect horizontal plane at roughly 25% of bag height for intuitive pocket targeting
+        const planeY = bag.height * 0.25;
+        if (Math.abs(ray.direction.y) > 0.01) {
+          const t = (planeY - ray.origin.y) / ray.direction.y;
+          if (t > 0) {
+            const hit = ray.origin.add(ray.direction.scale(t));
+            targetPocketId = findNearestPocketId({ x: hit.x, y: hit.y, z: hit.z }, bag);
+            targetPos = { x: hit.x, y: hit.y, z: hit.z };
+          }
+        }
+      }
+    }
+    onDropItemFromSidebar(itemId, targetPocketId, targetPos);
+  };
+
   return (
-    <div className="relative w-full h-full overflow-hidden">
+    <div
+      className="relative w-full h-full overflow-hidden"
+      onDragOver={handleViewportDragOver}
+      onDragLeave={handleViewportDragLeave}
+      onDrop={handleViewportDrop}
+    >
       <canvas
         ref={canvasRef}
         className="w-full h-full block outline-none touch-none"
         aria-label="Interactive 3D bag packing viewport rendered with Babylon.js"
       />
+      {isSidebarDragOver && (
+        <div className="pointer-events-none absolute inset-3 rounded-xl border-2 border-dashed border-[#EA580C] bg-[#EA580C]/8 flex items-center justify-center z-20">
+          <div className="rounded-lg bg-white/95 border border-[#EA580C]/40 px-4 py-2 text-xs font-semibold text-[#C2410C] shadow-md">
+            Drop item onto bag to pack it here
+          </div>
+        </div>
+      )}
       <div
         ref={dragHudRef}
         style={{ opacity: 0 }}
-        className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 rounded-md bg-slate-900/90 text-white px-2.5 py-1 font-mono tabular-nums text-[11px] shadow-md transition-opacity whitespace-nowrap"
+        className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 rounded-md bg-slate-900/92 text-white px-3 py-1.5 font-mono tabular-nums text-[11px] shadow-md transition-opacity whitespace-nowrap z-20"
       />
       {showLabels && (
         <div className="pointer-events-none absolute inset-0 overflow-hidden">

@@ -1,12 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
   AlertTriangle,
   ArrowDownToLine,
   ArrowLeftRight,
+  ArrowUpDown,
   Crosshair,
   Grid,
   Layers,
   Lock,
+  Magnet,
+  Minimize2,
   MoveVertical,
   PanelLeftClose,
   PanelLeftOpen,
@@ -26,6 +32,8 @@ import {
   type AirlinePolicy,
 } from './data/airlines';
 import {
+  alignPlacementInPocket,
+  compactPocketPlacements,
   compareStrategies,
   computeMetrics,
   computePackingSuggestions,
@@ -33,8 +41,12 @@ import {
   dropItemToSurfaceDetailed,
   expandItemInstances,
   findNearestValidPlacement,
+  nudgePlacement,
+  placeUnpackedItemInPocket,
   rotatePlacement90,
   run3DBinPacking,
+  swapPlacementsPositions,
+  type AlignMode,
   type PackingSuggestion,
 } from './lib/binPacking';
 import { resolveItemImage } from './lib/itemImages';
@@ -248,6 +260,8 @@ export default function App() {
   const [showCoG, setShowCoG] = useState(false);
   const [showBagPhoto, setShowBagPhoto] = useState(true);
   const [dragAxisMode, setDragAxisMode] = useState<'xz' | 'y'>('xz');
+  const [autoDropOnRelease, setAutoDropOnRelease] = useState(true);
+  const [swapSourceInstanceId, setSwapSourceInstanceId] = useState<string | null>(null);
   const captureScreenshotRef = useRef<(() => string | null) | null>(null);
   const [cameraPresetRequest, setCameraPresetRequest] = useState<{
     preset: CameraPreset;
@@ -705,24 +719,150 @@ export default function App() {
     [commitPlacements]
   );
 
-  const handleChangeSelectedPocket = (pocketId: string) => {
-    if (!selectedInstanceId) return;
-    const pocket = bag.pockets.find((p) => p.id === pocketId);
-    if (!pocket) return;
-    const next = dragHistoryRef.current.current.map((p) => {
-      if (p.instanceId !== selectedInstanceId) return p;
-      return {
-        ...p,
+  const handleChangeSelectedPocket = useCallback(
+    (pocketId: string) => {
+      if (!selectedInstanceId) return;
+      const pocket = bag.pockets.find((p) => p.id === pocketId);
+      if (!pocket) return;
+      const current = dragHistoryRef.current.current;
+      const target = current.find((p) => p.instanceId === selectedInstanceId);
+      if (!target) return;
+      const seed: PlacedItem = {
+        ...target,
         pocketId,
         position: {
           x: pocket.offsetX,
-          y: pocket.offsetY + p.size.y / 2,
+          y: pocket.offsetY + target.size.y / 2,
           z: pocket.offsetZ,
         },
       };
-    });
-    commitPlacements(next);
-  };
+      const dropped = dropItemToSurfaceDetailed(seed, current, bag, itemsById);
+      const settled = dropped.valid
+        ? dropped
+        : findNearestValidPlacement(seed, current, bag, itemsById);
+      const next = current.map((p) => (p.instanceId === selectedInstanceId ? settled.placement : p));
+      setStatusNotice(settled.valid ? null : settled.reason ?? `Moved to ${pocket.name}, adjust position.`);
+      commitPlacements(next);
+    },
+    [selectedInstanceId, bag, itemsById, commitPlacements]
+  );
+
+  const handleAlignSelected = useCallback(
+    (mode: AlignMode) => {
+      if (!selectedInstanceId) return;
+      const current = dragHistoryRef.current.current;
+      const target = current.find((p) => p.instanceId === selectedInstanceId);
+      if (!target) return;
+      if (target.locked) {
+        setStatusNotice('Unlock item before aligning.');
+        return;
+      }
+      const res = alignPlacementInPocket(target, mode, current, bag, itemsById);
+      if (!res.valid) {
+        setStatusNotice(res.reason ?? 'Could not align item cleanly.');
+        return;
+      }
+      setStatusNotice(null);
+      commitPlacements(current.map((p) => (p.instanceId === selectedInstanceId ? res.placement : p)));
+    },
+    [selectedInstanceId, bag, itemsById, commitPlacements]
+  );
+
+  const handleCompactSelectedPocket = useCallback(() => {
+    const current = dragHistoryRef.current.current;
+    const sel = current.find((p) => p.instanceId === selectedInstanceId);
+    const pocketId = sel?.pocketId ?? activePocketId ?? bag.pockets[0]?.id;
+    if (!pocketId) return;
+    const res = compactPocketPlacements(pocketId, current, bag, itemsById);
+    commitPlacements(res.placements);
+    setStatusNotice(
+      res.movedCount > 0
+        ? `Packed ${res.movedCount} ${res.movedCount === 1 ? 'item' : 'items'} tightly into the corner.`
+        : 'Compartment is already compact.'
+    );
+  }, [selectedInstanceId, activePocketId, bag, itemsById, commitPlacements]);
+
+  const handleDropItemToPocket = useCallback(
+    (itemId: string, pocketId: string, targetPos?: Vec3) => {
+      const item = itemsById.get(itemId);
+      if (!item) return;
+      const pocket = bag.pockets.find((p) => p.id === pocketId);
+      if (!pocket) return;
+      const current = dragHistoryRef.current.current;
+      const existing = current.filter((p) => p.itemId === itemId);
+
+      // If item has an unpacked copy (or isn't placed yet), place it directly into target pocket!
+      if (existing.length < Math.max(1, item.quantity)) {
+        const res = placeUnpackedItemInPocket({
+          item,
+          pocketId,
+          allPlacements: current,
+          bag,
+          itemsById,
+          applyCompression,
+          targetPos,
+        });
+        if (res.valid && res.placedInstanceId) {
+          setStatusNotice(`Placed ${item.name} into ${pocket.name}.`);
+          setSelectedInstanceId(res.placedInstanceId);
+          commitPlacements(res.placements, computeUnpackedFromState(activeItems, res.placements));
+        } else {
+          setStatusNotice(res.reason ?? `${item.name} does not fit inside ${pocket.name}.`);
+        }
+        return;
+      }
+
+      // Otherwise move the primary placed copy cleanly into target pocket (near cursor or center)
+      const targetPl = existing[0];
+      if (targetPl.locked) {
+        setStatusNotice(`Unlock ${item.name} before moving it.`);
+        return;
+      }
+      const cx = targetPos ? targetPos.x : pocket.offsetX;
+      const cz = targetPos ? targetPos.z : pocket.offsetZ;
+      const cy = targetPos ? Math.max(pocket.offsetY + targetPl.size.y / 2, targetPos.y) : pocket.offsetY + targetPl.size.y / 2;
+      const seed: PlacedItem = {
+        ...targetPl,
+        pocketId,
+        position: { x: cx, y: cy, z: cz },
+      };
+      const dropped = dropItemToSurfaceDetailed(seed, current, bag, itemsById);
+      const settled = dropped.valid ? dropped : findNearestValidPlacement(seed, current, bag, itemsById);
+      if (settled.valid) {
+        setStatusNotice(`Moved ${item.name} to ${pocket.name}.`);
+        setSelectedInstanceId(targetPl.instanceId);
+        commitPlacements(current.map((p) => (p.instanceId === targetPl.instanceId ? settled.placement : p)));
+      } else {
+        setStatusNotice(settled.reason ?? `${item.name} does not fit cleanly in ${pocket.name}.`);
+      }
+    },
+    [bag, itemsById, applyCompression, activeItems, commitPlacements]
+  );
+
+  const handleSelectInstanceSmart = useCallback(
+    (instanceId: string | null) => {
+      if (swapSourceInstanceId && instanceId && instanceId !== swapSourceInstanceId) {
+        const res = swapPlacementsPositions(
+          swapSourceInstanceId,
+          instanceId,
+          dragHistoryRef.current.current,
+          bag,
+          itemsById
+        );
+        setSwapSourceInstanceId(null);
+        if (res.valid) {
+          commitPlacements(res.placements);
+          setSelectedInstanceId(instanceId);
+          setStatusNotice('Swapped item positions.');
+        } else {
+          setStatusNotice(res.reason ?? 'Could not swap items.');
+        }
+        return;
+      }
+      setSelectedInstanceId(instanceId);
+    },
+    [swapSourceInstanceId, bag, itemsById, commitPlacements]
+  );
 
   const handleApplySuggestion = useCallback(
     (sg: PackingSuggestion) => {
@@ -1024,18 +1164,67 @@ export default function App() {
         return;
       }
       if (e.key === 'Escape') {
-        setSelectedInstanceId(null);
+        if (swapSourceInstanceId) {
+          setSwapSourceInstanceId(null);
+          setStatusNotice(null);
+        } else {
+          setSelectedInstanceId(null);
+        }
       } else if (e.key.toLowerCase() === 'r' && selectedInstanceId) {
         e.preventDefault();
         handleRotateSelected(e.shiftKey ? 'x' : 'y');
-      } else if (e.key.toLowerCase() === 'd' && selectedInstanceId) {
+      } else if ((e.key.toLowerCase() === 'd' || e.key.toLowerCase() === 'g') && selectedInstanceId) {
         e.preventDefault();
         handleDropSelected();
+      } else if (e.key.toLowerCase() === 'l' && selectedInstanceId) {
+        e.preventDefault();
+        handleToggleLock(selectedInstanceId);
+      } else if (
+        selectedInstanceId &&
+        (e.key === 'ArrowLeft' ||
+          e.key === 'ArrowRight' ||
+          e.key === 'ArrowUp' ||
+          e.key === 'ArrowDown')
+      ) {
+        e.preventDefault();
+        const current = dragHistoryRef.current.current;
+        const pl = current.find((p) => p.instanceId === selectedInstanceId);
+        if (!pl) return;
+        if (pl.locked) {
+          setStatusNotice('Unlock item before nudging.');
+          return;
+        }
+        const step = snapToGrid ? 0.5 : 1.0;
+        const delta: Partial<Vec3> =
+          e.key === 'ArrowLeft'
+            ? { x: -step }
+            : e.key === 'ArrowRight'
+            ? { x: step }
+            : e.key === 'ArrowUp'
+            ? e.shiftKey
+              ? { y: step }
+              : { z: -step }
+            : e.shiftKey
+            ? { y: -step }
+            : { z: step };
+        const moved = nudgePlacement(pl, delta, bag);
+        commitPlacements(current.map((p) => (p.instanceId === selectedInstanceId ? moved : p)));
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedInstanceId, handleUndo, handleRedo, handleRotateSelected, handleDropSelected]);
+  }, [
+    selectedInstanceId,
+    swapSourceInstanceId,
+    snapToGrid,
+    bag,
+    commitPlacements,
+    handleUndo,
+    handleRedo,
+    handleRotateSelected,
+    handleDropSelected,
+    handleToggleLock,
+  ]);
 
   const requestCamera = (preset: CameraPreset) => {
     setCameraPresetRequest((prev) => ({ preset, seq: (prev?.seq ?? 0) + 1 }));
@@ -1258,10 +1447,9 @@ export default function App() {
                       items: prev.items.filter((it) => it.id !== libItemId),
                     }));
                   }}
-                  onSelectInstance={(id) => {
-                    setSelectedInstanceId(id);
-                  }}
+                  onSelectInstance={handleSelectInstanceSmart}
                   onToggleLock={handleToggleLock}
+                  onDropItemToPocket={(itemId, pocketId) => handleDropItemToPocket(itemId, pocketId)}
                 />
               )}
 
@@ -1394,7 +1582,7 @@ export default function App() {
             metrics={metrics}
             selectedInstanceId={selectedInstanceId}
             activePocketId={activePocketId}
-            onSelectInstance={setSelectedInstanceId}
+            onSelectInstance={handleSelectInstanceSmart}
             onMovePlacement={handleMovePlacement}
             onDragEnd={handleDragEnd}
             xrayMode={xrayMode}
@@ -1403,6 +1591,10 @@ export default function App() {
             showLabels={showLabels}
             unitSystem={unitSystem}
             dimmedInstanceIds={packedChecklistIds}
+            autoDropOnRelease={autoDropOnRelease}
+            swapSourceInstanceId={swapSourceInstanceId}
+            onDropItemFromSidebar={handleDropItemToPocket}
+            onDragStatusNotice={setStatusNotice}
             captureRef={captureScreenshotRef}
             showGrid={showGrid}
             showCoG={showCoG}
@@ -1466,6 +1658,27 @@ export default function App() {
                     key={slot.index}
                     type="button"
                     onClick={() => handleSwitchBag(slot.index)}
+                    onDragOver={(e) => {
+                      if (
+                        slot.index !== activeBagIndex &&
+                        e.dataTransfer.types.includes('application/x-packform-item')
+                      ) {
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                      }
+                    }}
+                    onDrop={(e) => {
+                      const itemId = e.dataTransfer.getData('application/x-packform-item');
+                      if (itemId && slot.index !== activeBagIndex) {
+                        e.preventDefault();
+                        handleMoveItemToOtherBag(itemId);
+                      }
+                    }}
+                    title={
+                      slot.index !== activeBagIndex
+                        ? `Click to view Bag ${slot.index + 1}, or drag an item here to move it`
+                        : `Active bag: ${slot.name}`
+                    }
                     className={`px-2 h-full rounded-md transition-colors whitespace-nowrap ${
                       activeBagIndex === slot.index
                         ? 'bg-[#EA580C] text-white'
@@ -1521,6 +1734,12 @@ export default function App() {
                 onClick={() => setDragAxisMode((m) => (m === 'xz' ? 'y' : 'xz'))}
                 label={dragAxisMode === 'y' ? 'Lift Y' : 'Move XZ'}
                 icon={<MoveVertical className="w-3.5 h-3.5" />}
+              />
+              <ViewportToggle
+                active={autoDropOnRelease}
+                onClick={() => setAutoDropOnRelease((v) => !v)}
+                label="Auto-Drop"
+                icon={<Magnet className="w-3.5 h-3.5" />}
               />
             </div>
 
@@ -1676,11 +1895,73 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleDropSelected}
-                title="Drop onto surface (D)"
+                title="Drop onto surface (D / G)"
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium whitespace-nowrap"
               >
                 <ArrowDownToLine className="w-3.5 h-3.5" /> Drop
               </button>
+
+              <div
+                className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 p-0.5"
+                title="Align item inside compartment"
+              >
+                <button
+                  type="button"
+                  onClick={() => handleAlignSelected('left')}
+                  title="Align flush to left wall"
+                  className="p-1 rounded hover:bg-white text-slate-600 hover:text-slate-900"
+                >
+                  <AlignLeft className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleAlignSelected('center')}
+                  title="Center in pocket"
+                  className="p-1 rounded hover:bg-white text-slate-600 hover:text-slate-900"
+                >
+                  <AlignCenter className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleAlignSelected('right')}
+                  title="Align flush to right wall"
+                  className="p-1 rounded hover:bg-white text-slate-600 hover:text-slate-900"
+                >
+                  <AlignRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleCompactSelectedPocket}
+                title="Slide unlocked items in this pocket tightly into the corner"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium whitespace-nowrap"
+              >
+                <Minimize2 className="w-3.5 h-3.5" /> Pack tight
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (swapSourceInstanceId === selectedPlacement.instanceId) {
+                    setSwapSourceInstanceId(null);
+                    setStatusNotice(null);
+                  } else {
+                    setSwapSourceInstanceId(selectedPlacement.instanceId);
+                    setStatusNotice('Click another item to swap places (Esc to cancel).');
+                  }
+                }}
+                title="Swap position with another item"
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border font-medium whitespace-nowrap ${
+                  swapSourceInstanceId === selectedPlacement.instanceId
+                    ? 'border-teal-600 bg-teal-50 text-teal-800'
+                    : 'border-slate-200 hover:bg-slate-50 text-slate-700'
+                }`}
+              >
+                <ArrowUpDown className="w-3.5 h-3.5" />{' '}
+                {swapSourceInstanceId === selectedPlacement.instanceId ? 'Pick target…' : 'Swap'}
+              </button>
+
               {otherBagState && (
                 <button
                   type="button"
@@ -1705,6 +1986,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => handleToggleLock(selectedPlacement.instanceId)}
+                title="Lock/unlock item (L)"
                 className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border font-medium whitespace-nowrap ${
                   selectedPlacement.locked
                     ? 'border-[#EA580C] bg-[#EA580C]/10 text-[#C2410C]'
@@ -1830,8 +2112,8 @@ export default function App() {
 
           {/* Discreet interaction hint */}
           <div className="no-print pointer-events-none absolute bottom-2.5 left-3.5 text-[11px] text-slate-500">
-            Drag item to move · Hold Shift to lift vertically · Drag empty space to orbit · R to
-            rotate
+            Drag items to snap &amp; stack · Drag from list onto bag or pocket · Arrows nudge ·
+            Shift lift · Alt free · R rotate · L lock
           </div>
         </main>
       </div>
